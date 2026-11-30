@@ -1501,7 +1501,11 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    // The nearer plane as the near one, as frame generation has it: the title
+    // names the far plane first (near 10000, far 0.05, inverted depth), which
+    // as named made an endless projection from 10000 on and DLSS linearised
+    // depth against it (a smear, worst where depth tells most apart).
+    let constants = camera.planes_in_order().constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
