@@ -525,6 +525,7 @@ fn sweep() {
     crate::residency::refresh();
     // Host slots keeping released resources alive (`VICTORY_RELEASE_STALE_SLOTS`).
     crate::descriptor::release_stale_slots();
+    crate::shadow::trim_idle_snapshots();
     if crate::residency::pressured() {
         // Not to nothing: what the lists in the air use comes back next
         // frame, and was made anew for as long as the pressure held, which on

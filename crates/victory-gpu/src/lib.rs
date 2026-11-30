@@ -80,6 +80,8 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+mod idle_pool;
+mod write_ranges;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
