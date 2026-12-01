@@ -82,6 +82,89 @@ impl Fields {
     }
 }
 
+/// Texture filtering sharper than the title asks, on request (Smoodie7's render/fidelity
+/// branch): `VICTORY_ANISOTROPY=<2..16>` raises anisotropic samplers to that many taps,
+/// `VICTORY_ANISOTROPY_ALL=1` also turns trilinear ones anisotropic, and
+/// `VICTORY_TEXTURE_LOD_BIAS=<-2..1>` adds to the mip bias of filtered ones. Unset: the title's
+/// own samplers, as the console has them. Comparison, minimum and maximum samplers and those
+/// without mips are left as they are. Static samplers are part of root signatures, so pipelines
+/// made with other settings are made again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Sharpen {
+    anisotropy: u32,
+    all: bool,
+    bias: f32,
+}
+
+impl Sharpen {
+    const OFF: Self = Self { anisotropy: 0, all: false, bias: 0.0 };
+
+    fn parse(anisotropy: Option<&str>, all: Option<&str>, bias: Option<&str>) -> Self {
+        let anisotropy = anisotropy.and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |n| n.min(16));
+        let bias = bias
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|b| b.is_finite())
+            .map_or(0.0, |b| b.clamp(-2.0, 1.0));
+        Self { anisotropy, all: anisotropy > 1 && all.is_some_and(|v| v.trim() == "1"), bias }
+    }
+
+    /// What this run was asked for, read once (and said once when it is not the title's own).
+    pub(crate) fn asked() -> Self {
+        static ASKED: std::sync::OnceLock<Sharpen> = std::sync::OnceLock::new();
+        *ASKED.get_or_init(|| {
+            let var = |k: &str| std::env::var(k).ok();
+            let asked = Self::parse(
+                var("VICTORY_ANISOTROPY").as_deref(),
+                var("VICTORY_ANISOTROPY_ALL").as_deref(),
+                var("VICTORY_TEXTURE_LOD_BIAS").as_deref(),
+            );
+            if asked != Self::OFF {
+                tracing::info!(
+                    anisotropy = asked.anisotropy,
+                    trilinear_too = asked.all,
+                    lod_bias = asked.bias,
+                    "texture filtering sharpened over the title's (VICTORY_ANISOTROPY)"
+                );
+            }
+            asked
+        })
+    }
+
+    /// A host filter, anisotropy and mip bias with this applied; `lods` the sampler's minimum
+    /// and maximum level.
+    pub(crate) fn apply(self, filter: u32, anisotropy: u32, bias: f32, lods: [f32; 2]) -> (u32, u32, f32) {
+        let reduction = filter >> 7 & 3;
+        let has_mips = lods[1] > lods[0];
+        if self == Self::OFF || reduction != 0 || !has_mips {
+            return (filter, anisotropy, bias);
+        }
+        let mut out = (filter, anisotropy, bias);
+        let aniso = filter & 0x40 != 0;
+        let trilinear = filter & 0x11 == 0x11;
+        if self.anisotropy > 1 {
+            if aniso {
+                out.1 = anisotropy.max(self.anisotropy).min(16);
+            } else if self.all && trilinear {
+                out.0 = 0x55;
+                out.1 = self.anisotropy;
+            }
+        }
+        if self.bias != 0.0 && (aniso || filter & 0x10 != 0) {
+            out.2 = (bias + self.bias).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+        }
+        out
+    }
+
+    /// A sampler description with this applied.
+    pub(crate) fn desc(self, mut d: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+        let (filter, anisotropy, bias) = self.apply(d.Filter.0 as u32, d.MaxAnisotropy, d.MipLODBias, [d.MinLOD, d.MaxLOD]);
+        d.Filter = D3D12_FILTER(filter as i32);
+        d.MaxAnisotropy = anisotropy;
+        d.MipLODBias = bias;
+        d
+    }
+}
+
 /// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
 fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
     match mode {
@@ -123,6 +206,22 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sharpening_leaves_comparisons_and_mipless_samplers_alone() {
+        let sharp = Sharpen::parse(Some("16"), Some("1"), Some("-0.5"));
+        for comparison in [0xd5, 0x155, 0x1d5, 0x95] {
+            assert_eq!(sharp.apply(comparison, 4, 0.0, [0.0, 13.0]), (comparison, 4, 0.0));
+        }
+        assert_eq!(sharp.apply(0x15, 1, 0.0, [0.0, 0.0]), (0x15, 1, 0.0));
+        // Anisotropic: more taps; trilinear: anisotropic only with ALL.
+        assert_eq!(sharp.apply(0x55, 4, 0.0, [0.0, 13.0]), (0x55, 16, -0.5));
+        assert_eq!(sharp.apply(0x15, 1, 0.0, [0.0, 13.0]), (0x55, 16, -0.5));
+        let no_all = Sharpen::parse(Some("16"), None, None);
+        assert_eq!(no_all.apply(0x15, 1, 0.0, [0.0, 13.0]), (0x15, 1, 0.0));
+        assert_eq!(Sharpen::parse(None, None, Some("-9")).bias, -2.0);
+        assert_eq!(Sharpen::parse(Some("x"), Some("1"), None), Sharpen::OFF);
+    }
+
     use super::*;
 
     #[test]

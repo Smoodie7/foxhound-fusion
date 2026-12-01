@@ -495,6 +495,10 @@ namespace Foxhound
                     new string[] { "0.6", "0.8", "1.0", "1.3", "1.6" },
                     new string[] { "Darker (0.6)", "As tested (0.8)", "Brighter (1.0)", "Bright (1.3)", "Brightest (1.6)" },
                     "Ray tracing is off: an estimate stands in for the light that reaches rooms and shadows indirectly. This is the share of that estimate that is used; a higher value lifts dark rooms and shadows."),
+                new Opt("filtering", "Texture filtering", false, "game",
+                    new string[] { "game", "8", "16" },
+                    new string[] { "As the game (the console's own)", "8x anisotropic (sharper)", "16x anisotropic (sharpest)" },
+                    "How sharp textures look on surfaces seen at a slant (roads, floors, walls far away). As the game: the title's own samplers, as on the console. 8x and 16x raise the samplers that already filter anisotropically to that many taps; comparison (shadow) samplers and textures without levels stay as they are. A little more of the card's work; the processor is the limit on the tested PC. Smoodie7's change (render/fidelity)."),
                 new Opt("fps", "Frame rate", false, "title",
                     new string[] { "title", "40", "60" },
                     new string[] { "30 fps (the title's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)" },
@@ -556,6 +560,7 @@ namespace Foxhound
             "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_BVH_BUILDER", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
             "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR", "VICTORY_BCPACK_SAMPLES",
             "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE", "VICTORY_WINDOWS_BAR_MB", "VICTORY_WINDOW_KB", "VICTORY_WINDOW_TAILS",
+            "VICTORY_ANISOTROPY", "VICTORY_ANISOTROPY_ALL", "VICTORY_TEXTURE_LOD_BIAS",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -617,6 +622,9 @@ namespace Foxhound
             // models missing, ~19,600 waiting; off, as the layer's default, they load)
             if (textures == "ondemand") env["VICTORY_LEVELS_ON_DEMAND"] = "1";
             env["VICTORY_AMBIENT"] = s.Get("ambient", "0.8");
+            // Sharper texture filtering than the title asks (crate::sampler::Sharpen); the title's own by default.
+            string filtering = s.Get("filtering", "game");
+            if (filtering == "8" || filtering == "16") env["VICTORY_ANISOTROPY"] = filtering;
             env["VICTORY_DISPLAY"] = s.Get("display", "fullscreen");
             // Water without its tiled light (the two programs that leave black tiles on NVIDIA).
             if (s.Get("water", "light") == "nopatches") env["VICTORY_LEAVE_OUT"] = env["VICTORY_LEAVE_OUT"] + ",5dc3b25986622949,6f225b641c5b0708";
