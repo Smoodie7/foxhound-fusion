@@ -4829,6 +4829,63 @@ fn card_window_idle_ms() -> Option<u64> {
     })
 }
 
+/// Windows let go lately, and how long those made again soon after are kept: memory tiered by
+/// what came back (after fl4rion's window rule in VIctory-NVIDIA #3723). Under memory pressure the
+/// PC's idle time alone (2 to 5 s, [`crate::host::ram_idle_ms`]) let go windows the title reads
+/// in bursts, and they were made again seconds later: in one log with the PC nearly out of
+/// commit a third of the windows let go came back within 30 s, three in four in the worst
+/// stretch, each a new buffer, a wait for it to be resident and a full copy, 11 to 15 a second.
+/// A window made again within [`BACK_MS`] of its let-go waits at least 20 s the next time, then
+/// 40, then at most 60; one that did not come back for [`FORGET_MS`] goes back to the PC's idle
+/// time. With memory to spare the PC's idle time (5 minutes) is longer and nothing changes.
+/// `VICTORY_WINDOW_BACKOFF=0`: the PC's idle time alone, as before.
+#[derive(Default)]
+struct WindowBook {
+    /// `(start, len)` of windows let go, and when.
+    gone: std::collections::HashMap<(u64, u64), u64>,
+    /// `(start, len)` of windows that came back: the least idle time they wait, and when they last
+    /// came back.
+    keep: std::collections::HashMap<(u64, u64), (u64, u64)>,
+}
+
+static WINDOW_BOOK: Mutex<Option<WindowBook>> = Mutex::new(None);
+/// Windows made again within [`BACK_MS`] of their let-go, and looks that kept one for it.
+static WINDOW_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const BACK_MS: u64 = 30_000;
+const FORGET_MS: u64 = 600_000;
+
+fn window_backoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_BACKOFF").is_none_or(|v| v != "0"))
+}
+
+/// A window `key` is made: if it was let go less than [`BACK_MS`] ago, it waits longer next time.
+fn window_made(key: (u64, u64)) {
+    if !window_backoff() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let mut book = WINDOW_BOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let book = book.get_or_insert_default();
+    if let Some(at) = book.gone.remove(&key)
+        && now.saturating_sub(at) < BACK_MS
+    {
+        WINDOW_BACK[0].fetch_add(1, Ordering::Relaxed);
+        let floor = book.keep.get(&key).map_or(20_000, |(floor, _)| (floor * 2).min(60_000));
+        book.keep.insert(key, (floor, now));
+    }
+}
+
+/// The least idle time window `key` waits before it is let go (0: the PC's idle time alone).
+fn window_floor(book: &WindowBook, key: (u64, u64)) -> u64 {
+    book.keep.get(&key).map_or(0, |(floor, _)| *floor)
+}
+
+/// `(windows made again within 30 s of their let-go, looks that kept one for that)` since the start.
+pub(crate) fn window_backs() -> [u64; 2] {
+    WINDOW_BACK.each_ref().map(|n| n.load(Ordering::Relaxed))
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the heavy scene began, 974 (4.3 GB)
@@ -4857,22 +4914,59 @@ pub(crate) fn let_go_idle() {
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle_ms = card_window_idle_ms().map_or(idle_ms, |ms| idle_ms.min(ms));
+        let now = crate::host::now_ms();
+        let mut book = WINDOW_BOOK.lock().unwrap_or_else(|e| e.into_inner());
+        let book = book.get_or_insert_default();
+        book.gone.retain(|_, at| now.saturating_sub(*at) < BACK_MS);
+        book.keep.retain(|_, (_, back)| now.saturating_sub(*back) < FORGET_MS);
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
+                if Arc::strong_count(s) != 1 || crate::host::references(&s.buffer) != 1 {
+                    return false;
+                }
+                let used = s.used.load(Ordering::Relaxed);
+                if !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                    return false;
+                }
+                // Came back soon after a let-go before: kept longer ([`WindowBook`]).
+                let floor = window_floor(book, (s.start, s.len));
+                if floor > idle_ms && !crate::host::long_ago(used, floor, IDLE_FRAMES) {
+                    WINDOW_BACK[1].fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                true
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        if window_backoff() {
+            for shadow in &gone {
+                book.gone.insert((shadow.start, shadow.len), now);
+            }
+        }
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
+    }
+    // Once a minute at most, when it changed: what the windows' book did ([`WindowBook`]).
+    {
+        static SAID: Mutex<(u64, [u64; 2])> = Mutex::new((0, [0, 0]));
+        let backs = window_backs();
+        let now = crate::host::now_ms();
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if backs != said.1 && now.saturating_sub(said.0) >= 60_000 {
+            *said = (now, backs);
+            tracing::info!(
+                "windows of title memory: {} made again within 30 s of a let-go since the start, kept longer {} times for it (VICTORY_WINDOW_BACKOFF)",
+                backs[0],
+                backs[1]
+            );
+        }
     }
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
@@ -8128,6 +8222,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
+    window_made((start, len));
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
