@@ -80,6 +80,14 @@ pub const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 29;
 // `sl::ResourceType` (a char).
 pub const RESOURCE_TEX2D: u8 = 0;
 
+/// Whether a call did what it was asked: `eOk`, or done with the card over
+/// its budget ([`RESULT_OUT_OF_VRAM`]: the frame generation switch and state
+/// answer that too; taken as refused, the switch was asked again every
+/// present and never made).
+pub const fn ok(code: i32) -> bool {
+    code == 0 || code == RESULT_OUT_OF_VRAM
+}
+
 // `sl::ResourceLifecycle`.
 pub const ONLY_VALID_NOW: u32 = 0;
 pub const VALID_UNTIL_PRESENT: u32 = 1;
@@ -679,7 +687,8 @@ mod tests {
         assert_eq!(SDK_VERSION & 0xffff, 0xfedc);
         assert_eq!(result_name(0), "ok");
         assert_eq!(result_name(26), "missing constants");
-        assert_eq!(result_name(39), "warning: out of VRAM");
+        assert_eq!(result_name(RESULT_OUT_OF_VRAM), "warning: out of VRAM");
+        assert!(ok(0) && ok(RESULT_OUT_OF_VRAM) && !ok(1) && !ok(38));
         assert_eq!(result_name(-1), "unknown result");
     }
 }
