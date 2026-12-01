@@ -1,8 +1,16 @@
-# foxhound Fusion (working name): foxhound with VIctory Fusion's additions
+# foxhound Fusion
 
-foxhound's main branch (0.8.2 and what came after it: its launcher, its loading window, its memory sizing by the
-card) with what VIctory Fusion added on VIctory-NVIDIA, carried over one by one where foxhound did not have it
-already, and kept on top of foxhound's main as it moves.
+An unofficial fork of [foxhound](https://github.com/readmet3xt-lab/foxhound), the compatibility layer that runs an
+Xbox Series title natively on Windows from files **you** supply, tuned for NVIDIA RTX cards. foxhound Fusion keeps
+foxhound's main branch as it is (its launcher, loading window, DLSS and frame generation, memory sizing by the
+card) and adds what the VIctory Fusion work found on VIctory-NVIDIA: frame generation 3x and 4x on RTX 20, 30 and
+40 cards, a memory plan by the card and the PC, a truer picture, and a loading window that says how long is left.
+
+> **This repository contains no game files, code or assets.** You need your own legally obtained copy of the
+> title. This fork is not affiliated with or endorsed by the title's developer or publisher, Microsoft/Xbox,
+> NVIDIA, AMD, or the foxhound authors. Bundles that include game files are not ours.
+
+## What it adds to foxhound
 
 | Added | What it does |
 | --- | --- |
@@ -15,15 +23,55 @@ already, and kept on top of foxhound's main as it moves.
 | The picture | sRGB planes read as plain, two planes composed in the scene's own format (no 8-bit banding), DLSS's near plane named as frame generation names it; `VICTORY_CHARACTER_WAIT=1` for skinned meshes that wait rather than vanish |
 
 Already in foxhound, so not carried over: the host texture sweep under host pressure (foxhound's sweep always
-follows the card's rule), card buffer and window copies sized by the card. Not carried over: the in-game shader
-line (foxhound has no in-game text; its loading window says it before the game starts), and VIctory-NVIDIA's
-shader translator fixes, mirrors and depth twins, whose code differs too much here to move without tests in the
-game.
+follows the card's rule), and card buffer and window copies sized by the card. Not carried over yet: the in-game
+shader line (foxhound has no in-game text; its loading window says it before the game starts), and VIctory-NVIDIA's
+shader translator fixes, mirrors and depth twins, whose code differs too much here to move without tests in game.
 
-Before the first run of a new build the launcher translates the shaders and compiles the pipelines again (a few
-minutes). Back up your saves (`%LOCALAPPDATA%\victory\data`).
+## Quick start
 
-foxhound's README follows.
+1. Download `foxhound-fusion-windows-x64.zip` from this repository's Releases and unpack it anywhere (or build it,
+   below). It holds `Foxhound.exe` (the launcher), `victory.exe` (the layer), a README and the licence.
+2. Start `Foxhound.exe` and point it at the folder of your own copy of the title, as with foxhound. It uses
+   foxhound's settings (`%LOCALAPPDATA%\foxhound\launcher.ini`) and saves (`%LOCALAPPDATA%\victory\data`), so an
+   existing foxhound setup carries over. **Back up your saves first.**
+3. For DLSS and frame generation, set the folder of NVIDIA's Streamline SDK in the launcher (NVIDIA's licence does
+   not let it be shipped here). On an RTX 20, 30 or 40 card, Frame Generation 3x or 4x downloads MFG Unlocker once
+   (pinned release, checked against its author's SHA-256) into `%LOCALAPPDATA%\victory\mfg-unlocker`.
+4. Press **Play**. The first start of a new build translates the title's shaders and compiles its pipelines again
+   (a few minutes; the window shows the share done and the time left).
+
+## Build
+
+Windows, [Rust](https://rustup.rs) 1.98.1 with the MSVC toolchain, and the .NET Framework 4 compiler Windows has:
+
+```powershell
+git clone https://github.com/Smoodie7/foxhound-fusion
+cd foxhound-fusion
+.\scripts\build-launcher.ps1 -Package   # target\foxhound-windows-x64: Foxhound.exe, victory.exe, README, licence
+```
+
+If `rustup` picks the GNU toolchain on your PC, build the layer with
+`cargo +1.98.1-x86_64-pc-windows-msvc build --profile dist --locked -p victory`.
+
+## Credits
+
+- [foxhound](https://github.com/readmet3xt-lab/foxhound) and the projects it credits (below): everything this fork
+  stands on.
+- Smoodie7: the one-bounce light estimate, sharper texture filtering, and the tests behind both.
+- [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) contributors: the picture fixes carried over
+  (sRGB planes, two planes in the scene's format, DLSS near plane, skinned meshes that wait), and fl4rion's tiered
+  memory idea (#3723) behind the window back-off.
+- VIctory-reloaded (Biskwit): the measured memory profiles behind the memory plan.
+- [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) by dashdogy (MIT): fetched at run time, not shipped here.
+
+## Licence
+
+GPL-3.0-or-later, as foxhound (`LICENSE`). This fork modifies foxhound; each change is a commit of its own on top
+of foxhound's main branch, so `git log` shows what changed and when. Third-party notices: `THIRD_PARTY_NOTICES.md`.
+
+---
+
+The README of foxhound, which all of the above builds on, follows.
 
 ---
 
