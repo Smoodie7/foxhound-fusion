@@ -135,10 +135,9 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let face = face_lds(blake3::hash(container).as_bytes());
     let translate = |c: &[u8]| {
         let emit = || victory_shader::emit::translate(c).map_err(|e| e.to_string());
-        if face {
+        if face_lds(blake3::hash(c).as_bytes()) {
             victory_shader::emit::with_face_lds(emit)
         } else {
             emit()
