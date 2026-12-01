@@ -687,7 +687,7 @@ namespace Foxhound
             "VICTORY_STALE_TEXTURES", "VICTORY_FLIP_REQUEUE", "VICTORY_TEXTURE_LOOK_MS", "VICTORY_NEUTRAL_ALPHA", "VICTORY_QUERIES",
             "VICTORY_CARD_STEPS_ASIDE",
             "VICTORY_KEEP_SHOWN", "VICTORY_PRESSURE_RELATIVE", "VICTORY_QUEUE_SNAPSHOT", "VICTORY_TEXTURE_STAGE_MS",
-            "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE",
+            "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE", "VICTORY_WINDOWS_BAR_MB",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -854,6 +854,12 @@ namespace Foxhound
                 env["VICTORY_HELPER_PRIORITY"] = "0";
                 if (!env.ContainsKey("VICTORY_VRAM_BUDGET_MB") && card.Gb > 4) env["VICTORY_VRAM_BUDGET_MB"] = ((int)((card.Gb - 2.5) * 1024)).ToString();
             }
+            // The card's memory the layer plans with: the limit chosen (or Lossless Scaling's), else the card's.
+            double planGb = card.Gb, planMb;
+            string budgetMb;
+            if (env.TryGetValue("VICTORY_VRAM_BUDGET_MB", out budgetMb) && double.TryParse(budgetMb, out planMb) && planMb > 0)
+                planGb = card.Gb > 0 ? Math.Min(card.Gb, planMb / 1024) : planMb / 1024;
+            MemoryPlan(env, planGb, ramGb);
             env["VICTORY_LAUNCHER_KEYS"] = "1";
             if (!File.Exists(ControlSet.FilePath)) new ControlSet().Save();
             env["VICTORY_CONTROLS_FILE"] = ControlSet.FilePath;
@@ -883,6 +889,21 @@ namespace Foxhound
                 env[name.ToUpperInvariant()] = line.Substring(eq + 1).Trim();
             }
             return env;
+        }
+
+        // Where copies of the console's one memory live, from the card's memory and the PC's (after VIctory-reloaded's
+        // measured profiles; the card's buffer and window copies already follow the card's memory in the layer). Windows
+        // in card memory the processor writes through Resizable BAR: 4 GB on cards of 15 GB and more (3 GB with Frame
+        // Generation), 3 GB on cards of 11 GB and more in PCs under 24 GB of RAM (2 GB with Frame Generation); the layer
+        // puts them there only while a fifth of the card's budget is free. The windows' size on PCs with little RAM is
+        // foxhound's measured rule above (1 MiB with tails at 16 GB), not VIctory-reloaded's 64 KiB.
+        // The extra switches come after and override it (WINDOWS_BAR_MB=0: as before).
+        static void MemoryPlan(Dictionary<string, string> env, double cardGb, double ramGb)
+        {
+            bool smallRam = ramGb > 0 && ramGb < 22.5;
+            bool generating = env.ContainsKey("VICTORY_FRAMEGEN") || env.ContainsKey("VICTORY_FSR_FRAMEGEN");
+            int bar = cardGb >= 14.5 ? (generating ? 3072 : 4096) : cardGb >= 10.5 && smallRam ? (generating ? 2048 : 3072) : 0;
+            if (bar > 0) env["VICTORY_WINDOWS_BAR_MB"] = bar.ToString();
         }
 
         // The title's executable in a folder (or one folder below it); null: none or several.
