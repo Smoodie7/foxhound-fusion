@@ -494,6 +494,8 @@ static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static OUT_OF_VRAM_RUN: AtomicU64 = AtomicU64::new(0);
 const OUT_OF_VRAM_RUN_STEP: u64 = 30;
 static FAILED: AtomicU64 = AtomicU64::new(0);
+/// Upscalings recorded with the card over its memory budget (among [`EVALUATED`]).
+static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 static FORWARDED: AtomicU64 = AtomicU64::new(0);
 static FG_ON: AtomicU64 = AtomicU64::new(0);
 static FG_OFF: AtomicU64 = AtomicU64::new(0);
@@ -1537,16 +1539,26 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
-    if code != 0 {
-        // Out of the card's memory, a second's worth of upscalings in a row: the budget comes
-        // down a step (and again after as many more, up to the host's most).
-        if code == abi::RESULT_OUT_OF_VRAM && (OUT_OF_VRAM_RUN.fetch_add(1, Relaxed) + 1).is_multiple_of(OUT_OF_VRAM_RUN_STEP) {
+    // Streamline records the evaluation first and only then reports the card
+    // over its budget (sl.common's slEvaluateFeatureInternal): the work is in
+    // the list. Taken as a failure, one moment over budget left DLSS's output
+    // unmarked and frame generation without frames for the rest of the run
+    // (2026-12-01 18:42 log: 598 upscalings, then none for 6 minutes). It is
+    // still the card short of memory: a second's worth of them in a row takes
+    // the budget down a step (and again after as many more, up to the host's
+    // most), and none of them counts towards giving it back.
+    if code == abi::RESULT_OUT_OF_VRAM {
+        OVER_BUDGET.fetch_add(1, Relaxed);
+        once!(warn, "DLSS: recorded with the card over its memory budget (Streamline's warning; the upscaling runs)");
+        if (OUT_OF_VRAM_RUN.fetch_add(1, Relaxed) + 1).is_multiple_of(OUT_OF_VRAM_RUN_STEP) {
             crate::host::dlss_out_of_memory();
         }
+    } else if code != 0 {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
+    } else {
+        OUT_OF_VRAM_RUN.store(0, Relaxed);
+        crate::host::dlss_memory_fine();
     }
-    OUT_OF_VRAM_RUN.store(0, Relaxed);
-    crate::host::dlss_memory_fine();
     if let Some(began) = began {
         spent(T_UPSCALE, began);
     }
@@ -2406,12 +2418,13 @@ pub(crate) fn line(frames: f64) {
     if plan.dlss || forwarded > 0 {
         tracing::info!(
             "DLSS per frame: {:.2} upscalings by DLSS ({:.2} of them with the scene jittered), {:.2} failed, {:.2} left to the \
-             title's FidelityFX ({} by DLSS so far)",
+             title's FidelityFX ({} by DLSS so far); {:.2} recorded with the card over its memory budget",
             done as f64 / frames,
             JITTERED.swap(0, Relaxed) as f64 / frames,
             failed as f64 / frames,
             forwarded as f64 / frames,
-            EVALUATED_ALL.load(Relaxed)
+            EVALUATED_ALL.load(Relaxed),
+            OVER_BUDGET.swap(0, Relaxed) as f64 / frames
         );
     }
     if plan.framegen {
