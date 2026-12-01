@@ -110,6 +110,10 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// `frame + 1` of the last blind hash that found no change (0: none), so
+    /// a texture referenced in multiple submissions of the same frame is
+    /// blind-hashed at most once per frame.
+    blind_frame: u64,
     /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
     /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
     /// of that asking and what it found, how many askings in a row found it
@@ -143,6 +147,19 @@ static PLANES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::A
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
 const HOT_FRAMES: u64 = 64;
+/// Interval (frames) between blind hashes of an unwritten guarded texture.
+const HASH_EVERY: u64 = 8;
+
+/// Whether an unwritten guarded texture needs a blind hash on `frame`.
+/// Skips repeat checks within the same frame once an unchanged blind hash
+/// already ran (`blind_frame == frame + 1`), and otherwise hashes once per
+/// frame while `hot` or on its staggered [`HASH_EVERY`] turn.
+fn should_blind_hash(frame: u64, start: usize, hot: bool, blind_frame: u64) -> bool {
+    if blind_frame == frame.saturating_add(1) {
+        return false;
+    }
+    hot || frame.wrapping_add((start >> 16) as u64).is_multiple_of(HASH_EVERY)
+}
 
 /// Whether a guarded texture whose memory the hash found changed although
 /// the guard saw no write is hashed at every check for a while
@@ -1559,6 +1576,7 @@ impl Staging {
         let allow_guard = *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"));
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
+        let mut guard_frame = 0u64;
         if !alone
             && let Some((now, any_written, guarded)) =
                 waited(1, || crate::watch::writes_since(start, start + size, last.asked, allow_guard))
@@ -1578,30 +1596,35 @@ impl Staging {
                 crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
                 return size;
             }
-            const HASH_EVERY: u64 = 8;
             let unwritten = !any_written;
             last.asked = now;
             let frame = crate::frame::current();
-            let turn = frame
-                .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
+            guard_frame = frame;
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if !exact && unwritten && !turn && !hot {
+            if !exact && unwritten && !should_blind_hash(frame, start, hot, last.blind_frame) {
                 return 0;
             }
             blind = unwritten;
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
-            if blind && hot_textures() {
-                last.hot_until = crate::frame::current() + HOT_FRAMES;
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexHot, 1);
+            if blind {
+                last.blind_frame = 0;
+                if hot_textures() {
+                    last.hot_until = crate::frame::current() + HOT_FRAMES;
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::TexHot, 1);
+                }
+            }
+        };
+        let note_blind_unchanged = |last: &mut Last| {
+            if blind {
+                last.blind_frame = guard_frame.saturating_add(1);
             }
         };
         // From here on the texture's memory may be read in place. Held until
@@ -1615,7 +1638,15 @@ impl Staging {
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = crate::watch::title_memory_reading_now() else {
-                return self.refresh_unlocked(last, size);
+                let (bytes, changed) = self.refresh_unlocked(last, size);
+                if bytes > 0 {
+                    if changed {
+                        found_blind(last);
+                    } else {
+                        note_blind_unchanged(last);
+                    }
+                }
+                return bytes;
             };
             mapped
         } else if exact && exact_unlocked() {
@@ -1668,6 +1699,8 @@ impl Staging {
             }
             if changed {
                 found_blind(last);
+            } else {
+                note_blind_unchanged(last);
             }
             return size;
         }
@@ -1681,6 +1714,7 @@ impl Staging {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
+                    note_blind_unchanged(last);
                     return size;
                 }
                 last.hash = Some(hash);
@@ -1698,6 +1732,7 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
+            note_blind_unchanged(last);
             return size;
         }
         last.hash = Some(hash);
@@ -1714,9 +1749,10 @@ impl Staging {
     /// before keeps what it holds and the texture is looked at again at its
     /// next refresh (what was learnt about writes to it is forgotten, so
     /// that it is not passed over as unwritten); one never filled takes the
-    /// pages that are there ([`Staging::fill`]). Returns the bytes read.
-    fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
+    /// pages that are there ([`Staging::fill`]). Returns `(bytes_read, changed)`.
+    fn refresh_unlocked(&self, last: &mut Last, size: usize) -> (usize, bool) {
         use std::sync::atomic::Ordering::Relaxed;
+        let mut changed = false;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
                 return false;
@@ -1725,18 +1761,19 @@ impl Staging {
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
                 self.detile(read);
+                changed = true;
             }
             true
         });
         if read {
             UNLOCKED[0].fetch_add(1, Relaxed);
-            size
+            (size, changed)
         } else if last.hash.is_none() && fill_unlocked() {
-            self.fill(last, size)
+            (self.fill(last, size), true)
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
-            0
+            (0, false)
         }
     }
 
@@ -2521,6 +2558,25 @@ mod prelude_upload_tests {
 /// `cargo test -p victory-gpu allocation_costs -- --ignored --nocapture`.
 #[cfg(test)]
 mod allocation_costs {
+    use super::should_blind_hash;
+
+    /// Guarded blind hashing runs at most once per frame when unchanged,
+    /// checks every frame while hot, and otherwise keeps the staggered 8-frame turn.
+    #[test]
+    fn blind_hash_dedups_within_frame() {
+        let start = 0usize;
+        // Hot texture: first check in frame 10 runs, second check in frame 10 skips.
+        assert!(should_blind_hash(10, start, true, 0));
+        assert!(!should_blind_hash(10, start, true, 11));
+        // Next frame runs again while hot.
+        assert!(should_blind_hash(11, start, true, 11));
+
+        // Cooled texture: staggered 8-frame turn, deduped within the same frame.
+        assert!(should_blind_hash(16, start, false, 0));
+        assert!(!should_blind_hash(16, start, false, 17));
+        assert!(!should_blind_hash(17, start, false, 17));
+        assert!(should_blind_hash(24, start, false, 17));
+    }
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
