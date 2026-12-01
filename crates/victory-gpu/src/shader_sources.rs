@@ -37,7 +37,7 @@ float4 ps(V v) : SV_Target {
 
 /// Moved unchanged from `ambient.rs` (used there under its old name).
 pub(crate) const AMBIENT: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
+#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4), DescriptorTable(CBV(b1))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -51,7 +51,18 @@ cbuffer Set : register(b0) {
     // The room's floor (`VICTORY_AMBIENT_FLOOR=<share>[,<least>]`): the least light in a close
     // view, and its share (0: off).
     float floor_least; float floor_share;
+    // The depth is linear eye depth in metres (the reflection miss program's
+    // own receiver image), not reverse Z.
+    uint linear_depth;
 };
+#ifdef CAMERA
+// The diffuse resolve's own camera block (`draw.rs`): view rows, then
+// projection rows at byte 64.
+cbuffer NativeCamera : register(b1) {
+    float4 cameraView[4];
+    float4 cameraProjection[4];
+};
+#endif
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
@@ -72,15 +83,39 @@ RWStructuredBuffer<float4> points : register(u2);
 RWStructuredBuffer<float> depths : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
+// A depth sample in metres from the eye: linear depth as it is, reverse Z by
+// the near plane, or with the camera's projection where it is bound and
+// valid (a fixed 0.1 m near plane doubled distances under a 0.05 m one).
+float receiver_depth(float d) {
+    float z = linear_depth != 0 ? ((d > 0.0 && d < 1000.0) ? d : 1000.0)
+                                : min(near / max(d, 1e-7), 1000.0);
+#ifdef CAMERA
+    // For a right-handed reverse-Z perspective projection: d = P32 / z - P22.
+    // Screen jitter is in P20/P21 and does not affect clip-space depth.
+    // Check exponent bits: the compiled isfinite test accepted infinity.
+    float4 row0 = cameraProjection[0], row1 = cameraProjection[1];
+    float4 row2 = cameraProjection[2], row3 = cameraProjection[3];
+    if (linear_depth == 0 && all((asuint(row0) & 0x7f800000) != 0x7f800000) &&
+        all((asuint(row1) & 0x7f800000) != 0x7f800000) &&
+        all((asuint(row2) & 0x7f800000) != 0x7f800000) &&
+        all((asuint(row3) & 0x7f800000) != 0x7f800000) &&
+        row0.x > 0.0 && all(row0.yzw == 0.0) && row1.y > 0.0 && all(row1.xzw == 0.0) &&
+        row2.w == -1.0 && all(row3.xyw == 0.0) && row3.z > 0.0 && row2.z >= 0.0) {
+        z = d > 0.0 ? min(row3.z / (d + row2.z), 1000.0) : 1000.0;
+    }
+#endif
+    return z;
+}
+
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
     int2 q = clamp(p, int2(0, 0), int2(size) - 1);
     float d = depth.Load(int3(q, 0));
     // With the depth kept, the nearer of the two: what is drawn before the
     // miss program runs is where it is now, what is drawn after it (skinned
-    // geometry) where it was a frame ago.
-    if (kept) d = max(d, depths[uint(q.y) * width + uint(q.x)]);
-    float z = min(near / max(d, 1e-7), 1000.0);
+    // geometry) where it was a frame ago. (Reverse Z only, as the kept depth is.)
+    if (kept && linear_depth == 0) d = max(d, depths[uint(q.y) * width + uint(q.x)]);
+    float z = receiver_depth(d);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
@@ -1071,10 +1106,17 @@ pub(crate) const AMBIENT_PASSES: [(&str, &str); 8] = [
     ("RAISE", "keep_depth"),
 ];
 
-/// [`AMBIENT`] as one pass compiles it (`ambient.rs`).
+/// The ambient passes the diffuse resolve also runs with its own camera
+/// ([`ambient_source`] with `camera`): those that place the points it sees.
 #[allow(dead_code)]
-pub(crate) fn ambient_source(part: &str) -> String {
-    format!("#define {part}\n{AMBIENT}")
+pub(crate) const AMBIENT_CAMERA_PASSES: [(&str, &str); 3] = [("PLACE", "place"), ("GATHER", "gather"), ("RAISE", "raise")];
+
+/// [`AMBIENT`] as one pass compiles it (`ambient.rs`); with `camera`, depth
+/// read through the camera block's projection (`#define CAMERA`).
+#[allow(dead_code)]
+pub(crate) fn ambient_source(part: &str, camera: bool) -> String {
+    let camera = if camera { "#define CAMERA\n" } else { "" };
+    format!("#define {part}\n{camera}{AMBIENT}")
 }
 
 /// An argument clamp ([`INDIRECT_CLAMP`], [`INDIRECT_BATCH_CLAMP`]) with its three settings
@@ -1108,7 +1150,10 @@ pub(crate) fn forms() -> Vec<(String, &'static str, &'static str)> {
         (SEND_SCATTER.to_owned(), "main", "cs_5_1"),
     ];
     for (part, entry) in AMBIENT_PASSES {
-        out.push((ambient_source(part), entry, "cs_5_1"));
+        out.push((ambient_source(part, false), entry, "cs_5_1"));
+    }
+    for (part, entry) in AMBIENT_CAMERA_PASSES {
+        out.push((ambient_source(part, true), entry, "cs_5_1"));
     }
     for source in [INDIRECT_CLAMP, INDIRECT_BATCH_CLAMP] {
         for widest in INDIRECT_WIDEST {

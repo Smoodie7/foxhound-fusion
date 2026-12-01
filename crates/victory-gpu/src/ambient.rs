@@ -45,6 +45,14 @@
 //! right after that program, the same estimate taken along the reflected
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
+//!
+//! The receiver distance must match the input: the reflection miss
+//! program's per-layer R32_FLOAT image, where `draw.rs` finds it, already
+//! holds linear eye depth. The diffuse resolve instead reads reverse Z,
+//! reconstructed with the submitted camera projection where that binding is
+//! known. A fixed 0.1 m near plane doubled distances for the observed 0.05 m
+//! projection (2026-11-29 GPU samples, compared with the native opaque
+//! receivers; pull request 389, johnbernathal8).
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -320,6 +328,11 @@ struct Pass {
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     keep_depth: ID3D12PipelineState,
+    /// [`Pass::place`], [`Pass::gather`] and [`Pass::raise`] reading the
+    /// depth through the diffuse resolve's own camera ([`Views::camera`]).
+    projected_place: ID3D12PipelineState,
+    projected_gather: ID3D12PipelineState,
+    projected_raise: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     depths: ID3D12Resource,
@@ -334,8 +347,8 @@ unsafe impl Sync for Pass {}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
-    let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&crate::shader_sources::ambient_source(part), entry, s!("cs_5_1"))?;
+    let mut pipeline = |part: &str, entry, camera: bool| -> windows::core::Result<ID3D12PipelineState> {
+        let code = crate::host::compile(&crate::shader_sources::ambient_source(part, camera), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -349,14 +362,17 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
             device.CreateComputePipelineState(&desc)
         }
     };
-    let keep = pipeline("KEEP", s!("keep"))?;
-    let mean = pipeline("KEEP", s!("mean"))?;
-    let place = pipeline("PLACE", s!("place"))?;
-    let gather = pipeline("GATHER", s!("gather"))?;
-    let raise = pipeline("RAISE", s!("raise"))?;
-    let air = pipeline("AIR", s!("clear_air"))?;
-    let reflect = pipeline("REFLECT", s!("reflect_light"))?;
-    let keep_depth = pipeline("RAISE", s!("keep_depth"))?;
+    let keep = pipeline("KEEP", s!("keep"), false)?;
+    let mean = pipeline("KEEP", s!("mean"), false)?;
+    let place = pipeline("PLACE", s!("place"), false)?;
+    let gather = pipeline("GATHER", s!("gather"), false)?;
+    let raise = pipeline("RAISE", s!("raise"), false)?;
+    let air = pipeline("AIR", s!("clear_air"), false)?;
+    let reflect = pipeline("REFLECT", s!("reflect_light"), false)?;
+    let keep_depth = pipeline("RAISE", s!("keep_depth"), false)?;
+    let projected_place = pipeline("PLACE", s!("place"), true)?;
+    let projected_gather = pipeline("GATHER", s!("gather"), true)?;
+    let projected_raise = pipeline("RAISE", s!("raise"), true)?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -368,6 +384,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         air,
         reflect,
         keep_depth,
+        projected_place,
+        projected_gather,
+        projected_raise,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         depths: made(DEPTH_BYTES)?,
@@ -498,8 +517,28 @@ fn kept_depth() -> bool {
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether `depth` is the reflection miss program's own receiver depth for
+/// `image`: one single-channel float texel per receiver.
+pub(crate) fn ray_depth_fits(depth: &D3D12_RESOURCE_DESC, image: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_FLOAT};
+    let single = |d: &D3D12_RESOURCE_DESC| {
+        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1 && d.MipLevels == 1 && d.DepthOrArraySize == 1
+    };
+    single(depth)
+        && single(image)
+        && depth.Format == DXGI_FORMAT_R32_FLOAT
+        && image.Format == DXGI_FORMAT_R11G11B10_FLOAT
+        && depth.Width > 0
+        && depth.Height > 0
+        && (depth.Width, depth.Height) == (image.Width, image.Height)
+}
+
 /// What the passes read and write, as views in the heap the list has set.
 pub(crate) struct Views {
+    /// The diffuse resolve's submitted camera constants, if its program binds them.
+    pub(crate) camera: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// The depth is linear eye depth in metres ([`ray_depth_fits`]), not reverse Z.
+    pub(crate) linear_depth: bool,
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`].
@@ -777,12 +816,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let frame = crate::frame::current();
     // The depth kept, if it is of this size and of this frame or the two before.
     let kept = role == Role::Miss
+        && !views.linear_depth
         && kept_depth()
         && DEPTH_KEPT.load(Ordering::Relaxed) == size_word
         && frame.wrapping_sub(DEPTH_KEPT_IN.load(Ordering::Relaxed)) <= 2;
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 16];
+    let mut words = [0u32; 17];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -798,6 +838,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Floor { share: floor, least } = if matches!(pass.stats, Some((_, Some(_)))) { floor_set() } else { Floor { share: 0.0, least: 0.0 } };
     words[14] = least.to_bits();
     words[15] = floor.to_bits();
+    words[16] = u32::from(views.linear_depth);
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -805,7 +846,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -832,11 +873,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
+                let (place, gather, raise) = if let Some(camera) = views.camera {
+                    l.SetComputeRootDescriptorTable(7, camera);
+                    (&pass.projected_place, &pass.projected_gather, &pass.projected_raise)
+                } else {
+                    (&pass.place, &pass.gather, &pass.raise)
+                };
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(place, 8, 9, 1);
+                    run(gather, 20, 45, 1);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 if u64::from(views.depth_size[0]) * u64::from(views.depth_size[1]) * 4 <= DEPTH_BYTES {
                     run(&pass.keep_depth, views.depth_size[0].div_ceil(8), views.depth_size[1].div_ceil(8), 1);
                     DEPTH_KEPT.store(size_word, Ordering::Relaxed);
@@ -972,6 +1019,128 @@ mod tests {
         }
         // Where the title's light is above the estimate nothing changes.
         assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn receiver_depth_requires_a_matching_single_layer_float_image() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS};
+        let mut depth = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32_FLOAT,
+            Width: 960,
+            Height: 540,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            ..Default::default()
+        };
+        depth.SampleDesc.Count = 1;
+        let image = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R11G11B10_FLOAT, ..depth };
+        assert!(ray_depth_fits(&depth, &image));
+        for bad in [
+            D3D12_RESOURCE_DESC { Width: 1920, Height: 1080, ..depth },
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ..depth },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..depth },
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..depth },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..depth },
+        ] {
+            assert!(!ray_depth_fits(&bad, &image));
+        }
+        depth.SampleDesc.Count = 4;
+        assert!(!ray_depth_fits(&depth, &image));
+    }
+
+    /// The pass's own depth function with synthetic inputs, through the
+    /// camera block's layout. No title or capture data is needed.
+    #[test]
+    fn receiver_depth_shader_uses_the_input_encoding_and_projection() {
+        let Some(host) = host() else { return };
+        let source = format!(
+            "{}\n{}",
+            crate::shader_sources::ambient_source("CHECK", true),
+            r#"
+[RootSignature("RootConstants(num32BitConstants=17,b0),UAV(u1),CBV(b1)")]
+[numthreads(1,1,1)]
+void check_depth() { cells[width] = float4(receiver_depth(level), 0, 0, 0); }
+"#
+        );
+        // (A program of the test only: not among those built with the program.)
+        let code = crate::host::compile_now(&source, s!("check_depth"), s!("cs_5_1")).expect("depth shader");
+        // (depth sample, linear input, P22, P32, P23, expected metres).
+        // The first pair represents the same receiver with two near planes.
+        let cases = [
+            (0.025, false, 0.0, 0.05, -1.0, 2.0),
+            (0.05, false, 0.0, 0.1, -1.0, 2.0),
+            (0.024, false, 0.001, 0.05, -1.0, 2.0),
+            (0.0, false, 0.001, 0.05, -1.0, 1000.0),
+            (2.0, true, 0.0, 0.05, -1.0, 2.0),
+            (0.0, true, 0.0, 0.05, -1.0, 1000.0),
+            (-1.0, true, 0.0, 0.05, -1.0, 1000.0),
+            (f32::NAN, true, 0.0, 0.05, -1.0, 1000.0),
+            (f32::INFINITY, true, 0.0, 0.05, -1.0, 1000.0),
+            (0.025, false, 0.0, 0.05, 1.0, 4.0),
+            (0.025, false, 0.0, f32::INFINITY, -1.0, 4.0),
+            (0.025, false, f32::NAN, 0.05, -1.0, 4.0),
+        ];
+        let bytes = cases.len() as u64 * 16;
+        let output = host.uav_buffer(bytes).expect("output");
+        let read = host.read_back_buffer(bytes).expect("readback");
+        let (camera, mapped) = host.upload_buffer(cases.len() as u64 * 256).expect("camera");
+        let list = host.new_list().expect("list");
+        // SAFETY: live resources and shader; each 256-byte camera block is
+        // filled before submission, and the read-back follows a fence wait.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).expect("root");
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&desc).expect("pipeline");
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &output,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+            for (i, &(d, linear, p22, p32, p23, _)) in cases.iter().enumerate() {
+                // Four view rows, then four projection rows (byte 64).
+                let mut block = [0.0f32; 64];
+                block[16] = 1.0;
+                block[16 + 5] = 2.0;
+                block[16 + 8] = 0.001; // Screen jitter must not change depth.
+                block[16 + 9] = -0.001;
+                block[16 + 10] = p22;
+                block[16 + 11] = p23;
+                block[16 + 14] = p32;
+                std::ptr::copy_nonoverlapping(block.as_ptr().cast::<u8>(), mapped.add(i * 256), 256);
+                let mut words = [0u32; 17];
+                words[0] = f32::to_bits(d);
+                words[4] = 0.1f32.to_bits();
+                words[6] = i as u32;
+                words[16] = u32::from(linear);
+                list.list.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+                list.list.SetComputeRootConstantBufferView(2, camera.GetGPUVirtualAddress() + i as u64 * 256);
+                list.list.Dispatch(1, 1, 1);
+            }
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(&read, 0, &output, 0, bytes);
+            list.close();
+            host.execute_sync_internal(&list);
+            let mut data = std::ptr::null_mut();
+            read.Map(0, None, Some(&mut data)).expect("map");
+            let results = std::slice::from_raw_parts(data.cast::<f32>(), cases.len() * 4).to_vec();
+            read.Unmap(0, None);
+            camera.Unmap(0, None);
+            for (i, case) in cases.iter().enumerate() {
+                assert!((results[i * 4] - case.5).abs() < 1e-4, "case {i}: {} != {}", results[i * 4], case.5);
+            }
+        }
     }
 
     /// The passes compile with the system's compiler and the host takes them.
