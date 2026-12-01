@@ -3035,8 +3035,15 @@ pub(crate) fn let_go_idle() {
     let gone_ms = textures_gone_ms();
     let began = std::time::Instant::now();
     let local_only = most != u64::MAX;
+    // A part of the table at each look, cut short by [`walk_budget`].
+    let budget = if part == PART { walk_budget() } else { None };
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
+            break;
+        }
+        if out_of_time(budget, looked, began) {
+            // The next look goes on with this one, not looked at yet.
+            FROM.store(at, Relaxed);
             break;
         }
         looked += 1;
@@ -5023,6 +5030,33 @@ pub(crate) fn test_buffer(width: u64) -> This {
     out
 }
 
+/// (Ported from VIctory-NVIDIA 577c2211.) How long each of
+/// [`let_go_idle`]'s looks over a part of the table of textures may keep the
+/// submitting thread (`VICTORY_TEXTURE_SWEEP_MS`, default 3; `0`: no limit, a
+/// whole part at each look as before). A look that runs out stops where it
+/// is, and the next look, a second later, goes on from there. Parts of
+/// 8,192 cost the submitting thread 30 to 40 ms nearly every second of an
+/// open-world run in VIctory-NVIDIA (the "idle resources" part of the slow
+/// sweep lines), a hitch of two frames at 60 fps. Under the host's memory
+/// pressure ([`crate::residency::pressured`]) there is no limit: memory
+/// comes first then.
+fn walk_budget() -> Option<std::time::Duration> {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| walk_budget_ms(std::env::var("VICTORY_TEXTURE_SWEEP_MS").ok().as_deref()));
+    (ms > 0 && !crate::residency::pressured()).then(|| std::time::Duration::from_millis(ms))
+}
+
+/// [`walk_budget`]'s switch read: a number of milliseconds, else the default.
+fn walk_budget_ms(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(3)
+}
+
+/// Whether a look that began at `began` and has looked at `looked`
+/// textures is past `budget` (the clock is read every 32 textures).
+fn out_of_time(budget: Option<std::time::Duration>, looked: usize, began: std::time::Instant) -> bool {
+    budget.is_some_and(|b| looked > 0 && looked.is_multiple_of(32) && began.elapsed() >= b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5050,6 +5084,23 @@ mod tests {
             let (host, _, _, rows) = bc1.readback_region([0; 3], [logical, logical, 1]).unwrap();
             assert_eq!((host.width, host.height, rows.row, rows.rows), (4, 4, 8, 1));
         }
+    }
+
+    /// (Ported from VIctory-NVIDIA 577c2211.)
+    #[test]
+    fn a_look_over_the_textures_stops_at_its_budget() {
+        use std::time::{Duration, Instant};
+        assert_eq!(super::walk_budget_ms(None), 3);
+        assert_eq!(super::walk_budget_ms(Some(" 7 ")), 7);
+        assert_eq!(super::walk_budget_ms(Some("0")), 0, "0 is no limit");
+        assert_eq!(super::walk_budget_ms(Some("soon")), 3);
+        let long_ago = Instant::now() - Duration::from_millis(50);
+        let budget = Some(Duration::from_millis(3));
+        assert!(!super::out_of_time(None, 64, long_ago), "no budget, no end");
+        assert!(!super::out_of_time(budget, 0, long_ago), "the first is always looked at");
+        assert!(!super::out_of_time(budget, 33, long_ago), "the clock is read every 32");
+        assert!(super::out_of_time(budget, 64, long_ago));
+        assert!(!super::out_of_time(budget, 64, Instant::now()), "time left");
     }
 
     /// A mipped BC texture in the PC's memory that the card reads
