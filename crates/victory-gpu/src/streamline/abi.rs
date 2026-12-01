@@ -80,6 +80,13 @@ pub const RESOURCE_TEX2D: u8 = 0;
 /// `sl::Result::eWarnOutOfVRAM`: the feature ran; the card is over its budget.
 pub const WARN_OUT_OF_VRAM: i32 = 39;
 
+/// Whether a call did what it was asked: `eOk`, or done with the card over
+/// its budget (the frame generation switch and state answer that too; taken
+/// as refused, the switch was asked again every present and never made).
+pub const fn ok(code: i32) -> bool {
+    code == 0 || code == WARN_OUT_OF_VRAM
+}
+
 // `sl::ResourceLifecycle`.
 pub const ONLY_VALID_NOW: u32 = 0;
 pub const VALID_UNTIL_PRESENT: u32 = 1;
@@ -677,6 +684,7 @@ mod tests {
         assert_eq!(result_name(0), "ok");
         assert_eq!(result_name(26), "missing constants");
         assert_eq!(result_name(WARN_OUT_OF_VRAM), "warning: out of VRAM");
+        assert!(ok(0) && ok(WARN_OUT_OF_VRAM) && !ok(1) && !ok(38));
         assert_eq!(result_name(-1), "unknown result");
     }
 }
