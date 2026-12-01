@@ -899,6 +899,26 @@ mod heap_range_tests {
     }
 }
 
+#[cfg(test)]
+mod output_size_tests {
+    use super::State;
+
+    /// `VICTORY_OUTPUT_SIZE` parses to the named size (case and spacing
+    /// tolerated), and anything unset or malformed falls back to 2560x1440.
+    #[test]
+    fn parses_the_output_size_or_falls_back() {
+        assert_eq!(State::output_size_of(Some("3440x1440")), (3440, 1440));
+        assert_eq!(State::output_size_of(Some("2560x1440")), (2560, 1440));
+        assert_eq!(State::output_size_of(Some(" 3440X1440 ")), (3440, 1440));
+        assert_eq!(State::output_size_of(None), (2560, 1440));
+        assert_eq!(State::output_size_of(Some("")), (2560, 1440));
+        assert_eq!(State::output_size_of(Some("garbage")), (2560, 1440));
+        assert_eq!(State::output_size_of(Some("3440x")), (2560, 1440));
+        assert_eq!(State::output_size_of(Some("0x1440")), (2560, 1440));
+        assert_eq!(State::output_size_of(Some("3440x0")), (2560, 1440));
+    }
+}
+
 /// Textures brought up to date for shaders that pick them by index
 /// ([`State::heap_textures`]), the bytes of their memory, and the slots
 /// still waiting.
@@ -5070,13 +5090,14 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
-    /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
-    /// it patches the image for it): the frontend's last triangle is drawn
-    /// in output pixels, but some screens project it against the legacy
+    /// With a native 1440p-tall output (`VICTORY_NATIVE_1440P=1`, set by the
+    /// runner when it patches the image for it, and `VICTORY_OUTPUT_SIZE=WxH`
+    /// naming the output size): the frontend's last triangle is drawn in
+    /// output pixels, but some screens project it against the legacy
     /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
-    /// the projection lands on the 2560x1440 target. The scissor and target
-    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
-    /// GPL-3.0-or-later).
+    /// the projection lands on the output target. The scissor and target
+    /// stay at the output size. From DexNom's fork
+    /// (`State::native_frontend_viewport`, GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
@@ -5087,7 +5108,10 @@ impl State {
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+        let (output_width, output_height) = Self::output_size();
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
+            != (0.0, 0.0, output_width as f32, output_height as f32)
+        {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
@@ -5120,6 +5144,27 @@ impl State {
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| tracing::info!("the frontend's legacy 4K projection drawn on the 1440p target"));
         Some(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport })
+    }
+
+    /// The output size the runner asked for (`VICTORY_OUTPUT_SIZE=WxH`, set
+    /// beside the 1440p and ultrawide patches), read once; else 2560x1440.
+    fn output_size() -> (u32, u32) {
+        static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+        *SIZE.get_or_init(|| Self::output_size_of(std::env::var("VICTORY_OUTPUT_SIZE").ok().as_deref()))
+    }
+
+    /// Parses `VICTORY_OUTPUT_SIZE=WxH` (fallback 2560x1440 when unset or
+    /// malformed): the output-pixel viewport the frontend's last triangle
+    /// draws with.
+    fn output_size_of(value: Option<&str>) -> (u32, u32) {
+        let asked = value.and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+        });
+        match asked {
+            Some((w, h)) if w > 0 && h > 0 => (w, h),
+            _ => (2560, 1440),
+        }
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
