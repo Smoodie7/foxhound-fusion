@@ -135,7 +135,15 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let face = face_lds(blake3::hash(container).as_bytes());
+    let translate = |c: &[u8]| {
+        let emit = || victory_shader::emit::translate(c).map_err(|e| e.to_string());
+        if face {
+            victory_shader::emit::with_face_lds(emit)
+        } else {
+            emit()
+        }
+    };
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
@@ -144,6 +152,40 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
     Ok(shader)
+}
+
+/// First eight BLAKE3 bytes of the 23 face network and two head normals
+/// programs identified by VIctory-Neo 9eb44fa6 (Series X 1.0.2.1).
+fn face_lds(hash: &[u8; 32]) -> bool {
+    let id = u64::from_be_bytes(hash[..8].try_into().expect("eight hash bytes"));
+    matches!(
+        id,
+        0x38a65783327c30b6
+            | 0x60c4f9d76c3aed89
+            | 0x3eed5349508763fb
+            | 0x25c0eac2493ca478
+            | 0xf8425d3c03df62a0
+            | 0x44679bc29abcf17a
+            | 0xd603b4c3b6505026
+            | 0x3931481a3e2ff49f
+            | 0x7031554d409c394f
+            | 0xe72489e94f2e167a
+            | 0xe52a6557e730c889
+            | 0xc41ee78453b1eed8
+            | 0xfcbb2e25040a325b
+            | 0x24a83bd1f400880f
+            | 0x6b1ec09dad51d662
+            | 0x95efe597345a9e17
+            | 0xe45172602f6280b6
+            | 0x0709e8356abd9082
+            | 0xe4576c6eca0f8ce3
+            | 0x6831220e1ed5878f
+            | 0x433e7b2c5496ceea
+            | 0x7de0f9db96ddd295
+            | 0x3d65925d7cd4a39a
+            | 0x7ae4af7c4309b836
+            | 0xe4a7e088c7780ce8
+    )
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -375,6 +417,19 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn face_lds_matches_the_container_hash_in_display_order() {
+        let hash = |id: u64| {
+            let mut h = [0xff; 32];
+            h[..8].copy_from_slice(&id.to_be_bytes());
+            h
+        };
+        assert!(face_lds(&hash(0xe4a7e088c7780ce8)));
+        assert!(face_lds(&hash(0x0709e8356abd9082)));
+        assert!(!face_lds(&hash(0x61e54e90adccaf6a))); // blend-shape map, separate scheduling fix
+        assert!(!face_lds(&hash(0xe4a7e088c7780ce9)));
+    }
 
     fn shader() -> HostShader {
         HostShader {

@@ -55,6 +55,8 @@ pub(crate) struct Pending {
     character: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
+    /// The game dispatches the face blend-shape mapping only once for each head.
+    head_mapping: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
 }
@@ -148,7 +150,10 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
-        let scene_input = scene_input(&shaders);
+        let head_mapping = shaders
+            .iter()
+            .any(|s| s.stage == "compute" && s.hash == "61e54e90adccaf6a");
+        let scene_input = head_mapping || scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
@@ -164,6 +169,7 @@ impl Pending {
             screen,
             character,
             scene_input,
+            head_mapping,
             left_out,
             shaders,
             graphics,
@@ -339,8 +345,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
-        start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        if p.head_mapping {
+            // A frame-budget timeout here loses the face for the rest of the scene.
+            // make() also joins an in-flight build through the same OnceLock.
+            p.make();
+        } else {
+            start(p, REQUESTED);
+            wait(p, crate::frame::current());
+        }
     }
     p.made.get()?.as_ref()
 }
@@ -706,6 +718,27 @@ mod tests {
         });
         assert_eq!(calls, 1);
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    #[test]
+    #[ignore = "requires a physical D3D12 GPU, a local head-map shader and zero wait budgets"]
+    fn first_head_map_request_returns_and_reuses_a_host_pipeline() {
+        assert_eq!(wait_budget(), Duration::ZERO);
+        assert_eq!(screen_budget(), Duration::ZERO);
+        let host = crate::host::host().expect("a D3D12 device");
+        assert!(!host.software, "the test needs a hardware adapter");
+
+        let path =
+            std::env::var_os("FOXHOUND_TEST_HEAD_SHADER").expect("set FOXHOUND_TEST_HEAD_SHADER");
+        let container = std::fs::read(path).expect("read the local head-map shader container");
+        let shader = super::super::shader("compute", &container);
+        assert_eq!(shader.hash, "61e54e90adccaf6a");
+        let pending = Arc::new(Pending::new(vec![shader], None));
+        assert!(pending.made.get().is_none());
+
+        let first = ready(&pending).expect("first dispatch needs the head-map pipeline");
+        let next = ready(&pending).expect("the same pipeline must remain available");
+        assert!(std::ptr::eq(first, next));
     }
 
     #[test]
