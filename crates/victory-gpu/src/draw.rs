@@ -5090,8 +5090,7 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
-    /// With a native 1440p-tall output (`VICTORY_NATIVE_1440P=1`, set by the
-    /// runner when it patches the image for it, and `VICTORY_OUTPUT_SIZE=WxH`
+    /// With an ultrawide output (`VICTORY_NATIVE_ULTRAWIDE=1` and `VICTORY_OUTPUT_SIZE=WxH`
     /// naming the output size): the frontend's last triangle is drawn in
     /// output pixels, but some screens project it against the legacy
     /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
@@ -5100,7 +5099,7 @@ impl State {
     /// (`State::native_frontend_viewport`, GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
+        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_ULTRAWIDE").as_deref() == Ok("1"))
             || self.depth != 0
         {
             return None;
