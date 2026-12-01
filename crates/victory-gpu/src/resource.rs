@@ -2447,6 +2447,7 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
+    let local_only = most != u64::MAX;
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
@@ -2466,7 +2467,8 @@ pub(crate) fn let_go_idle() {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                (!local_only || !in_pc_heap(&host.texture))
+                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -2572,6 +2574,9 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
         if !in_pc_heap(&host.texture) {
             return false;
         }
+        if !fits_promotion(bytes, host.bytes, room) {
+            return true;
+        }
         let idle = used != 0
             && crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES)
             && !crate::texture::host_wrote(at)
@@ -2634,6 +2639,13 @@ fn back_room_with_real(line: u64, credited_used: u64, budget: u64, real_used: u6
     }
     let real_room = budget.saturating_sub(REAL_MARGIN).saturating_sub(real_used);
     room.min(real_room)
+}
+
+/// Whether a PC-heap copy of `next` bytes fits within the remaining promotion
+/// allowance (`room - used`) without overshooting the pass budget.
+#[cfg(any(windows, test))]
+fn fits_promotion(used: u64, next: u64, room: u64) -> bool {
+    next <= room.saturating_sub(used)
 }
 
 /// Effective `(idle_ms, most)` for [`let_go_idle`]: takes the stricter of the
@@ -5446,6 +5458,11 @@ float4 lit() : SV_Target { return 1.0; }
             back_room_with_real(line, roomy_used - 200 * MIB, budget, roomy_used, true),
             back_room(line, roomy_used - 200 * MIB)
         );
+        // Oversized candidate is skipped so the pass does not exceed its remaining allowance.
+        assert!(!fits_promotion(0, 32 * MIB, 20 * MIB));
+        assert!(fits_promotion(0, 20 * MIB, 20 * MIB));
+        assert!(!fits_promotion(12 * MIB, 16 * MIB, 20 * MIB));
+        assert!(fits_promotion(12 * MIB, 8 * MIB, 20 * MIB));
     }
 
     /// With `VICTORY_ROOM_REAL` on, `let_go_idle` still evicts when real VRAM
