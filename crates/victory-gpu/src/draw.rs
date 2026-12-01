@@ -24,6 +24,89 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+/// The reflection receiver interface: packed ray data, linear receiver depth,
+/// radiance output, then the tracing, view and dispatch constant blocks.
+/// Role alone also includes miss programs with a different table layout.
+fn receiver_interface(role: crate::ambient::Role, used: &[UsedResource]) -> bool {
+    role == crate::ambient::Role::Miss && [
+        (ResourceType::Srv, 88), (ResourceType::Srv, 96), (ResourceType::Uav, 104),
+        (ResourceType::Cbv, 112), (ResourceType::Cbv, 120), (ResourceType::Cbv, 128),
+    ].iter().all(|&(kind, offset)| used.iter().any(|u| {
+        u.kind == kind && u.root == RootType::Table && u.slot == 1 && u.table_offset_dwords == offset
+    }))
+}
+
+/// An explicit receiver SRV must expose the sole 2D float mip and depth plane.
+/// A default view inherits those properties from the validated resource.
+fn receiver_view(view: &View) -> bool {
+    match view {
+        View::Shader(_, None) => true,
+        View::Shader(_, Some(d)) => crate::resource::pc_format(d[0]) == 41 && d[1] == 4
+            && d[4] == 0 && matches!(d[5], 1 | u32::MAX) && d[6] == 0 && d[7] == 0,
+        _ => false,
+    }
+}
+
+fn ambient_slot(start: u32, offset_dwords: u32, count: u32) -> Option<u32> {
+    let byte = start.checked_add(offset_dwords.checked_mul(4)?)?;
+    (byte % 32 == 0 && byte / 32 < count).then_some(byte / 32)
+}
+
+#[cfg(test)]
+mod ambient_input_tests {
+    use super::*;
+
+    #[test]
+    fn receiver_interface_rejects_other_roles_roots_slots_and_offsets() {
+        let used: Vec<_> = [
+            (ResourceType::Srv, 88), (ResourceType::Srv, 96), (ResourceType::Uav, 104),
+            (ResourceType::Cbv, 112), (ResourceType::Cbv, 120), (ResourceType::Cbv, 128),
+        ].into_iter().map(|(kind, table_offset_dwords)| UsedResource {
+            kind, table_offset_dwords, root: RootType::Table, slot: 1,
+            lower_bound: 0, stride: 1, dwords: 8, user_data: 0,
+        }).collect();
+        assert!(receiver_interface(crate::ambient::Role::Miss, &used));
+        assert!(!receiver_interface(crate::ambient::Role::Resolve, &used));
+        for i in 0..used.len() {
+            let mut missing = used.clone();
+            missing.remove(i);
+            assert!(!receiver_interface(crate::ambient::Role::Miss, &missing));
+            for field in 0..4 {
+                let mut changed = used.clone();
+                match field {
+                    0 => changed[i].slot = 0,
+                    1 => changed[i].root = RootType::Constants,
+                    2 => changed[i].table_offset_dwords += 8,
+                    _ => changed[i].kind = ResourceType::Sampler,
+                }
+                assert!(!receiver_interface(crate::ambient::Role::Miss, &changed));
+            }
+        }
+    }
+
+    #[test]
+    fn receiver_view_rejects_other_formats_dimensions_mips_and_planes() {
+        let d = [41, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
+        assert!(receiver_view(&View::Shader(1, Some(d))));
+        assert!(receiver_view(&View::Shader(1, None)));
+        for (word, value) in [(0, 42), (1, 5), (4, 1), (5, 2), (6, 1), (7, 1)] {
+            let mut bad = d;
+            bad[word] = value;
+            assert!(!receiver_view(&View::Shader(1, Some(bad))));
+        }
+        assert!(!receiver_view(&View::Constant(1, 480)));
+    }
+
+    #[test]
+    fn ambient_slots_reject_overflow_misalignment_and_heap_overrun() {
+        assert_eq!(ambient_slot(32, 96, 14), Some(13));
+        assert_eq!(ambient_slot(32, 96, 13), None);
+        assert_eq!(ambient_slot(1, 96, 14), None);
+        assert_eq!(ambient_slot(32, u32::MAX, u32::MAX), None);
+        assert_eq!(ambient_slot(u32::MAX - 15, 8, u32::MAX), None);
+    }
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -4010,7 +4093,7 @@ impl State {
             // A view of a texture the title placed in its memory is a placed
             // record; its host texture is the one placed_texture names (run
             // final-3: the miss program's depth and most of its textures).
-            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::view(table.checked_add(u64::from(offset) * 4)?)?;
             let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
             let resource = match view {
                 View::Shader(r, _) | View::Unordered(r, ..) => r,
@@ -4020,10 +4103,12 @@ impl State {
                 Some(m) => m.1,
                 None => self.user_value(true, slot, RootType::Table, 0),
             };
+            // SAFETY: the bound heap is live for this list.
+            let index = ambient_slot(start, offset, unsafe { heap.heap.GetDesc() }.NumDescriptors)?;
             let host = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
-            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+            Some((desc, heap.gpu_handle(index)))
         };
         let at = match role {
             Role::Resolve => LIGHT,
@@ -4155,7 +4240,30 @@ impl State {
             }
             if target_only { None } else { plain }
         };
+        // For this reflection-miss interface the per-layer R32_FLOAT input has one
+        // texel per reflection ray. Direct GPU samples distinguish it from
+        // the full-size auxiliary depth image which contains mostly clear values.
+        let ray_depth = (|| {
+            if !receiver_interface(role, &t.used) { return None; }
+            let Root::Table(table) = self.roots_ref(true).get(1)? else { return None };
+            for (offset, size) in [(112, 656), (120, 480), (128, 80)] {
+                if !matches!(crate::descriptor::view(table.checked_add(offset * 4)?),
+                    Some(View::Constant(_, bytes)) if bytes == size) { return None; }
+            }
+            let view = crate::descriptor::view(table.checked_add(96 * 4)?)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            if !receiver_view(&view) { return None; }
+            let packed = entry(ResourceType::Srv, (1, 88))?.0;
+            let (output, output_handle) = entry(ResourceType::Uav, (1, 104))?;
+            if packed.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || packed.Format.0 != 42
+                || packed.SampleDesc.Count != 1 || packed.MipLevels != 1 || packed.DepthOrArraySize != 1
+                || (packed.Width, packed.Height) != (output.Width, output.Height)
+                || image.as_ref().is_none_or(|(_, handle)| handle.ptr != output_handle.ptr) { return None; }
+            entry(ResourceType::Srv, (1, 96)).filter(|(d, _)| crate::ambient::ray_depth_fits(d, &output))
+        })();
+        let linear_depth = ray_depth.is_some();
         let depth = match role {
+            Role::Miss if linear_depth => ray_depth,
             Role::Resolve => usual_depth(DEPTH).or_else(|| {
                 let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
                 scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
@@ -4263,7 +4371,30 @@ impl State {
             }
             return false;
         }
+        // This diffuse resolve interface uses the 480-byte per-view block at
+        // s1+216 dwords: view rows, then projection rows at byte 64. Match
+        // both its binding and size; the shader validates the projection.
+        // Rebind the submitted descriptor, including slots filled at execute.
+        let camera = if role == Role::Resolve {
+            t.used.iter().filter(|u| u.kind == ResourceType::Cbv && u.root == RootType::Table && u.slot == 1 && u.table_offset_dwords == 216)
+                .find_map(|u| {
+                    let Root::Table(table) = self.roots_ref(true).get(usize::from(u.slot))? else { return None };
+                    let offset = u.table_offset_dwords.checked_mul(4)?;
+                    let View::Constant(_, 480) = crate::descriptor::view(table.checked_add(u64::from(offset))?)? else {
+                        return None;
+                    };
+                    let start = self.ambient_tables.iter().find(|m| m.0 == u.slot).map_or_else(
+                        || self.user_value(true, u.slot, RootType::Table, 0), |m| m.1);
+                    // SAFETY: the bound heap is live for this list.
+                    let count = unsafe { heap.heap.GetDesc() }.NumDescriptors;
+                    ambient_slot(start, u.table_offset_dwords, count).map(|index| heap.gpu_handle(index))
+                })
+        } else {
+            None
+        };
         let ran = crate::ambient::after(list, role, &Views {
+            camera,
+            linear_depth,
             image,
             depth,
             size: [of.Width as u32, of.Height],
