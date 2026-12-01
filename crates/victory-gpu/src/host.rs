@@ -7120,6 +7120,9 @@ impl Host {
             lists.push(Some(check));
         }
         split.part(4);
+        if let Some(own) = &own {
+            own.wait_recorded();
+        }
         if publish {
             // Its fence value now, under the lock: what is sent later, by
             // any thread, signals a higher one.

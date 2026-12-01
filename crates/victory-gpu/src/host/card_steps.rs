@@ -860,15 +860,84 @@ static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::Ato
 /// of [`lay_out`]).
 static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Owned D3D12 recording work for [`Taken`], executed on a dedicated helper
+/// thread (`victory-card-rec`) while the submitting thread runs write-watch,
+/// refreshes, and list steps (~25-35 ms of overlap).
+#[cfg(not(feature = "diagnostics"))]
+struct CardRecordJob {
+    list: ID3D12GraphicsCommandList,
+    between: ID3D12Resource,
+    levels: Vec<(Vec<(ID3D12Resource, u64, u64, u64)>, Vec<(ID3D12Resource, u64, u64, u64)>)>,
+}
+
+#[cfg(not(feature = "diagnostics"))]
+// SAFETY: D3D12 command lists and resources are free-threaded; the submitting
+// thread waits on the completion condvar before submitting or recycling `list`.
+unsafe impl Send for CardRecordJob {}
+
+#[cfg(not(feature = "diagnostics"))]
+impl CardRecordJob {
+    fn run(self) {
+        for (idx, (reads, writes)) in self.levels.iter().enumerate() {
+            let r: Vec<(&ID3D12Resource, u64, u64, u64)> = reads.iter().map(|(b, o, a, l)| (b, *o, *a, *l)).collect();
+            let w: Vec<(&ID3D12Resource, u64, u64, u64)> = writes.iter().map(|(b, o, a, l)| (b, *o, *a, *l)).collect();
+            record(idx == 0, &self.list, &self.between, &r, &w);
+        }
+        // SAFETY: `self.list` is open and exclusively owned by this job until signaled.
+        if let Err(e) = unsafe { self.list.Close() } {
+            fail(format_args!(
+                "a host card_steps command list did not close ({e}): a command recorded into it was invalid"
+            ));
+        }
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn record_async(job: CardRecordJob) -> Arc<(Mutex<bool>, std::sync::Condvar)> {
+    type Task = Box<dyn FnOnce() + Send>;
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Task>>>> = OnceLock::new();
+    let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let signal = done.clone();
+    let task: Task = Box::new(move || {
+        job.run();
+        *signal.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        signal.1.notify_all();
+    });
+    let thread = THREAD.get_or_init(|| {
+        let (send, recv) = std::sync::mpsc::channel::<Task>();
+        std::thread::Builder::new()
+            .name("victory-card-rec".into())
+            .spawn(move || {
+                crate::cores::keep_helper_on_fast_cores("victory-card-rec");
+                for task in recv {
+                    task();
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    match thread {
+        Some(send) => {
+            if let Err(err) = send.lock().unwrap_or_else(|e| e.into_inner()).send(task) {
+                (err.0)();
+            }
+        }
+        None => task(),
+    }
+    done
+}
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
 pub(super) struct Taken {
-    own: Own,
+    own: Option<Own>,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
     /// The slots it fills, if they are written later ([`Host::card_steps`]).
     slots: Option<Slots>,
+    /// Completion signal for background D3D12 command recording, if started.
+    recorded: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
 }
 
 /// The descriptor slots a submission's steps on the card fill: each is
@@ -907,7 +976,17 @@ impl Slots {
 
 impl Taken {
     pub(super) fn list(&self) -> &HostList {
-        &self.own.list
+        &self.own.as_ref().unwrap_or_else(|| unreachable!()).list
+    }
+
+    /// Waits for background D3D12 command recording of `own.list` to finish.
+    pub(super) fn wait_recorded(&self) {
+        if let Some(done) = &self.recorded {
+            let mut finished = done.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*finished {
+                finished = done.1.wait(finished).unwrap_or_else(|e| e.into_inner());
+            }
+        }
     }
 
     /// The slots left for later, to write before the submission's lists go
@@ -931,11 +1010,20 @@ impl Taken {
     }
 
     /// The submission has run and landed: the list and its buffer are free.
-    pub(super) fn landed(self) {
-        // The host copies its steps held go; its commands stay until the
-        // next use resets it.
-        drop(std::mem::take(&mut *self.own.list.deferred()));
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+    pub(super) fn landed(mut self) {
+        self.wait_recorded();
+        if let Some(own) = self.own.take() {
+            // The host copies its steps held go; its commands stay until the
+            // next use resets it.
+            drop(std::mem::take(&mut *own.list.deferred()));
+            POOL.lock().unwrap_or_else(|e| e.into_inner()).push(own);
+        }
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.wait_recorded();
     }
 }
 
@@ -1124,28 +1212,61 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
-        for level in 0..=levels {
-            // One copy for each span of places of this level.
-            let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
-                .iter()
-                .filter(|s| s.level == level)
-                .map(|s| {
-                    let from = &read_from[s.first];
-                    (&from.buffer, from.offset(s.src as u64), s.at, s.len as u64)
-                })
-                .collect();
-            let mut writes = Vec::new();
-            for op in ops.iter().filter(|op| op.level == level) {
-                let len = op.len as u64;
-                match &op.to {
-                    To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                    To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
-                    To::Slot(..) => {}
+        #[cfg(feature = "diagnostics")]
+        let recorded = {
+            for level in 0..=levels {
+                let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
+                    .iter()
+                    .filter(|s| s.level == level)
+                    .map(|s| {
+                        let from = &read_from[s.first];
+                        (&from.buffer, from.offset(s.src as u64), s.at, s.len as u64)
+                    })
+                    .collect();
+                let mut writes = Vec::new();
+                for op in ops.iter().filter(|op| op.level == level) {
+                    let len = op.len as u64;
+                    match &op.to {
+                        To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
+                        To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
+                        To::Slot(..) => {}
+                    }
                 }
+                record(level == 0, &own.list.list, &own.between, &reads, &writes);
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
-        }
-        own.list.close();
+            own.list.close();
+            None
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let recorded = {
+            let mut level_jobs = Vec::with_capacity(levels as usize + 1);
+            for level in 0..=levels {
+                let reads: Vec<(ID3D12Resource, u64, u64, u64)> = read_spans
+                    .iter()
+                    .filter(|s| s.level == level)
+                    .map(|s| {
+                        let from = &read_from[s.first];
+                        (from.buffer.clone(), from.offset(s.src as u64), s.at, s.len as u64)
+                    })
+                    .collect();
+                let mut writes = Vec::new();
+                for op in ops.iter().filter(|op| op.level == level) {
+                    let len = op.len as u64;
+                    match &op.to {
+                        To::Copy(to, dst) => writes.push((to.buffer.clone(), to.offset(*dst as u64), op.at, len)),
+                        To::Buffer(buffer) => writes.push((buffer.clone(), 0, op.at, len)),
+                        To::Slot(..) => {}
+                    }
+                }
+                level_jobs.push((reads, writes));
+            }
+            own.list.left_open[0].store(0, Ordering::Release);
+            Some(record_async(CardRecordJob {
+                list: own.list.list.clone(),
+                between: own.between.clone(),
+                levels: level_jobs,
+            }))
+        };
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
@@ -1204,10 +1325,11 @@ impl Host {
         noted(&ops);
         spent.end();
         Ok(Some(Taken {
-            own,
+            own: Some(own),
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
             copied,
             slots,
+            recorded,
         }))
     }
 
