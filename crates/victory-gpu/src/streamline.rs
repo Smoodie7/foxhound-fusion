@@ -431,6 +431,8 @@ pub(crate) fn title_presents(frame: u64) {
 // reported shown; and in all.
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+/// Upscalings recorded with the card over its memory budget (among [`EVALUATED`]).
+static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 static FORWARDED: AtomicU64 = AtomicU64::new(0);
 static FG_ON: AtomicU64 = AtomicU64::new(0);
 static FG_OFF: AtomicU64 = AtomicU64::new(0);
@@ -1299,7 +1301,15 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
-    if code != 0 {
+    // Streamline records the evaluation first and only then reports the card
+    // over its budget (sl.common's slEvaluateFeatureInternal): the work is in
+    // the list. Taken as a failure, one moment over budget left DLSS's output
+    // unmarked and frame generation without frames for the rest of the run
+    // (2026-12-01 18:42 log: 598 upscalings, then none for 6 minutes).
+    if code == abi::WARN_OUT_OF_VRAM {
+        OVER_BUDGET.fetch_add(1, Relaxed);
+        once!(warn, "DLSS: recorded with the card over its memory budget (Streamline's warning; the upscaling runs)");
+    } else if code != 0 {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }
     if let Some(began) = began {
@@ -2105,12 +2115,13 @@ pub(crate) fn line(frames: f64) {
     if plan.dlss || forwarded > 0 {
         tracing::info!(
             "DLSS per frame: {:.2} upscalings by DLSS ({:.2} of them with the scene jittered), {:.2} failed, {:.2} left to the \
-             title's FidelityFX ({} by DLSS so far)",
+             title's FidelityFX ({} by DLSS so far); {:.2} recorded with the card over its memory budget",
             done as f64 / frames,
             JITTERED.swap(0, Relaxed) as f64 / frames,
             failed as f64 / frames,
             forwarded as f64 / frames,
-            EVALUATED_ALL.load(Relaxed)
+            EVALUATED_ALL.load(Relaxed),
+            OVER_BUDGET.swap(0, Relaxed) as f64 / frames
         );
     }
     if plan.framegen {

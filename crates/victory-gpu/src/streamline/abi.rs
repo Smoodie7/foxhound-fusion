@@ -77,6 +77,9 @@ pub const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 29;
 // `sl::ResourceType` (a char).
 pub const RESOURCE_TEX2D: u8 = 0;
 
+/// `sl::Result::eWarnOutOfVRAM`: the feature ran; the card is over its budget.
+pub const WARN_OUT_OF_VRAM: i32 = 39;
+
 // `sl::ResourceLifecycle`.
 pub const ONLY_VALID_NOW: u32 = 0;
 pub const VALID_UNTIL_PRESENT: u32 = 1;
@@ -673,7 +676,7 @@ mod tests {
         assert_eq!(SDK_VERSION & 0xffff, 0xfedc);
         assert_eq!(result_name(0), "ok");
         assert_eq!(result_name(26), "missing constants");
-        assert_eq!(result_name(39), "warning: out of VRAM");
+        assert_eq!(result_name(WARN_OUT_OF_VRAM), "warning: out of VRAM");
         assert_eq!(result_name(-1), "unknown result");
     }
 }
