@@ -6974,8 +6974,9 @@ impl Host {
         let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
             batch.copy_spans(runs);
             let ranges: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect();
+            let guarded: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.guarded_copy()).map(|s| (s.1, s.2)).collect();
             SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
-            let first = crate::watch::ask_first(ranges);
+            let first = crate::watch::ask_first(ranges, guarded);
             ahead.part(0);
             first
         });
@@ -7093,12 +7094,18 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
+            let need_full_spans = asked_first.is_none();
+            if need_full_spans {
+                batch.copy_spans(runs);
+            } else if let Some(own) = &own {
+                batch.extend_copy_spans(own.list());
+            }
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
+            let mut guarded_done = false;
             match asked_first {
                 // Begun beside the first steps: waited for here. Made again,
                 // whole, if flights were waited for or settled since (what
@@ -7106,20 +7113,29 @@ impl Host {
                 // does not hold is asked: the ranges of the list of steps
                 // done on the card, which was made after it.
                 Some(first) => {
-                    first.wait();
+                    let ok = first.wait();
                     ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
-                    if waited_for_flights || settled_for_sweep {
+                    if !ok || waited_for_flights || settled_for_sweep {
                         ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
                         crate::watch::ask_once(&batch.ranges);
-                    } else if crate::watch::ask_more(&batch.ranges) {
-                        ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                    } else if own.is_some() {
+                        if crate::watch::ask_more(&batch.ranges) {
+                            ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        crate::watch::guard_ahead(&guarded_refreshes(&[own.as_ref().unwrap().list()]));
+                        guarded_done = true;
+                    } else {
+                        guarded_done = true;
                     }
                 }
                 None => crate::watch::ask_once(&batch.ranges),
             }
             // The view memory its lists refresh, guarded in one go (`crate::watch::guard_ahead`):
             // the refreshes then find it published.
-            crate::watch::guard_ahead(&guarded_refreshes(runs));
+            if !guarded_done {
+                let guarded: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.guarded_copy()).map(|s| (s.1, s.2)).collect();
+                crate::watch::guard_ahead(&guarded);
+            }
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -9930,31 +9946,35 @@ impl Batch {
     fn copy_spans(&mut self, runs: &[&HostList]) {
         self.spans.clear();
         self.spans_at.clear();
+        for list in runs {
+            self.extend_copy_spans(list);
+        }
+    }
+
+    fn extend_copy_spans(&mut self, list: &HostList) {
         // (Most come several times on end.)
         let mut last = (0, 0);
-        for list in runs {
-            for step in &list.deferred().copies {
-                let Step::Refresh(shadow, address, len) = step else {
-                    continue;
-                };
-                let (from, to) = (*address, *address + *len);
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                let at = if last.0 == key && key != 0 {
-                    last.1
-                } else {
-                    match self.spans_at.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(at) => *at.get(),
-                        std::collections::hash_map::Entry::Vacant(place) => {
-                            place.insert(self.spans.len());
-                            self.spans.push((shadow.clone(), from, to));
-                            self.spans.len() - 1
-                        }
+        for step in &list.deferred().copies {
+            let Step::Refresh(shadow, address, len) = step else {
+                continue;
+            };
+            let (from, to) = (*address, *address + *len);
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let at = if last.0 == key && key != 0 {
+                last.1
+            } else {
+                match self.spans_at.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(at) => *at.get(),
+                    std::collections::hash_map::Entry::Vacant(place) => {
+                        place.insert(self.spans.len());
+                        self.spans.push((shadow.clone(), from, to));
+                        self.spans.len() - 1
                     }
-                };
-                last = (key, at);
-                let span = &mut self.spans[at];
-                (span.1, span.2) = (span.1.min(from), span.2.max(to));
-            }
+                }
+            };
+            last = (key, at);
+            let span = &mut self.spans[at];
+            (span.1, span.2) = (span.1.min(from), span.2.max(to));
         }
     }
 

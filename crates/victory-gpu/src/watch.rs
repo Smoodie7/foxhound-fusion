@@ -752,32 +752,41 @@ pub(crate) fn first() -> bool {
     *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
 }
 
-/// A submission's one asking, begun by [`ask_first`]: whether it is made.
-pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
+/// A submission's one asking, begun by [`ask_first`]: `None` while running,
+/// `Some(true)` once both `ask_once` and `guard_ahead` completed normally,
+/// `Some(false)` if the worker panicked.
+pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<Option<bool>>, Condvar)>);
 
 impl AskedFirst {
-    /// Until that asking is made (or has given up: [`ask_more`] finds out).
-    pub(crate) fn wait(self) {
+    /// Until that asking is made (or has given up: returns `false` then).
+    pub(crate) fn wait(self) -> bool {
         let done = &*self.0;
         let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
-        while !*made {
+        loop {
+            if let Some(ok) = *made {
+                return ok;
+            }
             made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
 
-/// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]);
-/// here and now if there is no such thread.
-pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+/// [`ask_once`] of `ranges` followed by [`guard_ahead`] of `guarded`, begun on
+/// the thread kept for it ([`first`]); here and now if there is no such thread.
+pub(crate) fn ask_first(ranges: Vec<(usize, usize)>, guarded: Vec<(usize, usize)>) -> AskedFirst {
     type Job = Box<dyn FnOnce() + Send>;
     static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
-    let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    let done = std::sync::Arc::new((Mutex::new(None), Condvar::new()));
     let told = done.clone();
     let job: Job = Box::new(move || {
         // (However it ends, the submission that waits goes on: where no
         // asking stands it makes its own.)
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
-        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ask_once(&ranges);
+            guard_ahead(&guarded);
+        }))
+        .is_ok();
+        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
         told.1.notify_all();
     });
     let thread = THREAD.get_or_init(|| {
@@ -821,20 +830,32 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
         let j = journal();
         j.kept.then(|| j.ahead.clone())
     };
-    let Some(held) = held else {
+    let Some(mut held) = held else {
         ask_once(ranges);
         return true;
     };
-    // (Outside the journal's lock: `published` has locks of its own.)
+    merge_ahead(&mut held);
+    // (Outside the journal's lock: `published` has locks of its own; check
+    // the sorted `held` intervals with binary search first to avoid taking
+    // `published`'s locks for already-covered ranges.)
     let all_held = ranges.iter().all(|&(start, end)| {
+        if start >= end {
+            return true;
+        }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        start >= end || published(start, end) || held.iter().any(|&(a, b)| a <= first && last <= b)
+        interval_contains(&held, first, last) || published(start, end)
     });
     if all_held {
         return false;
     }
     ask_rest(ranges);
     true
+}
+
+/// Whether a sorted, merged slice of half-open page intervals `[a, b)` covers `[first, last)`.
+fn interval_contains(sorted: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let pos = sorted.partition_point(|&(a, _)| a <= first);
+    pos > 0 && sorted[pos - 1].1 >= last
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -4303,7 +4324,7 @@ mod tests {
         let (p, q) = (fresh(), fresh());
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
-        ask_first(vec![(p, p + 4 * PAGE)]).wait();
+        assert!(ask_first(vec![(p, p + 4 * PAGE)], Vec::new()).wait());
         assert!(journal().written.contains_key(&(p / PAGE + 1)), "the first asking did not note the page written");
         // SAFETY: committed pages of ours.
         unsafe { ((q + 2 * PAGE) as *mut u8).write_volatile(1) };
@@ -4311,7 +4332,7 @@ mod tests {
         assert!(journal().written.contains_key(&(q / PAGE + 2)), "the asking for more did not note the page written");
         ask_once_end();
         // An empty asking is waited for like any other.
-        ask_first(Vec::new()).wait();
+        assert!(ask_first(Vec::new(), Vec::new()).wait());
         ask_once_end();
         // SAFETY: our allocations.
         unsafe {
@@ -6034,5 +6055,20 @@ mod ask_holds {
         assert!(j.any_written_after(10, 20, 7));
         assert!(j.any_written_after(10, 20, 5));
         assert!(!j.any_written_after(20, 30, 1));
+    }
+
+    #[test]
+    fn interval_contains_matches_sorted_merged_ranges() {
+        let mut held = vec![(10, 15), (20, 30), (15, 18)];
+        super::merge_ahead(&mut held);
+        assert_eq!(held, vec![(10, 18), (20, 30)]);
+        assert!(super::interval_contains(&held, 10, 18));
+        assert!(super::interval_contains(&held, 12, 16));
+        assert!(super::interval_contains(&held, 20, 30));
+        assert!(!super::interval_contains(&held, 9, 12));
+        assert!(!super::interval_contains(&held, 16, 20));
+        assert!(!super::interval_contains(&held, 18, 20));
+        assert!(!super::interval_contains(&held, 25, 31));
+        assert!(!super::interval_contains(&[], 10, 11));
     }
 }
