@@ -598,6 +598,10 @@ namespace Foxhound
                         : new string[] { "Off (an estimate lights rooms and shadows)", "Software, experimental (costs frame rate)" },
                     "Experimental, off by default. Software: the program's own ray-traced light (rooms lit by what bounces in, light probes, shadows of its lights) runs as translated programs on any card, with no ray-tracing hardware used. It can cost a lot of frame rate (tens of milliseconds a frame on some cards). While it is on, the \"Dark areas\" setting has no effect (the program's own light takes its place). It also places up to 4 GB more on the card for the program's memory as its shaders read it; on a card with less room that memory stays in the PC's memory, which is slower. Changing this setting makes the shaders go through again once, so the next start takes longer. Known: moving objects can show wrong shadows or light for a moment." +
                     (HwRtShown ? " Hardware: the program's ray-tracing structures are built by the card's own ray-tracing hardware instead (a card with DXR tier 1.1 and shader model 6.5; on another card it stays off and the log says why). It also works on 6 and 8 GB cards: the layer sizes the card memory it takes for this to each card itself, and the launcher sets no limit for it. Software and Hardware are one setting, so only one of them runs." : "")),
+                new Opt("filtering", "Texture filtering", false, "game",
+                    new string[] { "game", "8", "16" },
+                    new string[] { "As the game (the console's own)", "8x anisotropic (sharper)", "16x anisotropic (sharpest)" },
+                    "How sharp textures look on surfaces seen at a slant (roads, floors, walls far away). As the game: the program's own samplers, as on the console. 8x and 16x raise the samplers that already filter anisotropically to that many taps; comparison (shadow) samplers and textures without levels stay as they are. A little more of the card's work; the processor is the limit on the tested PC. Smoodie7's change (render/fidelity)."),
                 new Opt("fps", "Frame rate", false, "title",
                     new string[] { "title", "40", "60", "none" },
                     new string[] { "30 fps (the program's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)", "No limit (experimental: as fast as frames are made)" },
@@ -688,6 +692,7 @@ namespace Foxhound
             "VICTORY_CARD_STEPS_ASIDE",
             "VICTORY_KEEP_SHOWN", "VICTORY_PRESSURE_RELATIVE", "VICTORY_QUEUE_SNAPSHOT", "VICTORY_TEXTURE_STAGE_MS",
             "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE", "VICTORY_WINDOWS_BAR_MB",
+            "VICTORY_ANISOTROPY", "VICTORY_ANISOTROPY_ALL", "VICTORY_TEXTURE_LOD_BIAS",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -819,6 +824,9 @@ namespace Foxhound
             // Hardware ray tracing, only while the choice is shown (a value kept from a build that showed it does
             // nothing otherwise). No budget is set here: the layer sizes the structures' memory to each card itself.
             else if (rt == "hardware" && HwRtShown) env["VICTORY_HW_RT"] = "1";
+            // Sharper texture filtering than the title asks (crate::sampler::Sharpen); the title's own by default.
+            string filtering = s.Get("filtering", "game");
+            if (filtering == "8" || filtering == "16") env["VICTORY_ANISOTROPY"] = filtering;
             env["VICTORY_DISPLAY"] = s.Get("display", "fullscreen");
             if (s.Get("pads", "direct") == "windows") env["VICTORY_HID_PADS"] = "0";
             if (s.Get("stats", "off") == "on") env["VICTORY_PANEL"] = "1";
