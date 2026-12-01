@@ -661,6 +661,9 @@ namespace Foxhound
             // with all four. Each is turned back in "Further switches" (KEEP_SHOWN=1, QUEUE_SNAPSHOT=0,
             // TEXTURE_STAGE_MS=16, PRESSURE_RELATIVE=0).
             "VICTORY_KEEP_SHOWN=2", "VICTORY_QUEUE_SNAPSHOT=1",
+            // The light estimate as one bounce of the title's own light (no burned-white rooms or frosty floors;
+            // Smoodie7's tests on an RTX 4070 Ti SUPER, 2026-11-27). AMBIENT_ONCE=0 in the extra switches: as before.
+            "VICTORY_AMBIENT_ONCE=1",
         };
 
         // Switches that do not change a shader's translation: left out of the stamp that decides
@@ -684,7 +687,7 @@ namespace Foxhound
             "VICTORY_STALE_TEXTURES", "VICTORY_FLIP_REQUEUE", "VICTORY_TEXTURE_LOOK_MS", "VICTORY_NEUTRAL_ALPHA", "VICTORY_QUERIES",
             "VICTORY_CARD_STEPS_ASIDE",
             "VICTORY_KEEP_SHOWN", "VICTORY_PRESSURE_RELATIVE", "VICTORY_QUEUE_SNAPSHOT", "VICTORY_TEXTURE_STAGE_MS",
-            "VICTORY_MFG_UNLOCKER",
+            "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
