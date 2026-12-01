@@ -432,6 +432,15 @@ namespace Foxhound
         public bool Nvidia { get { return Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0; } }
         // DLSS Multi Frame Generation (3x to 6x): GeForce RTX 50 cards.
         public bool Rtx50 { get { return Nvidia && System.Text.RegularExpressions.Regex.IsMatch(Name, @"RTX\s*50\d\d"); } }
+        // GeForce RTX 20, 30 and 40 cards (not Quadro or RTX PRO): MFG Unlocker, someone else's mod (github.com/dashdogy/MFG-Unlocker,
+        // MIT), lets DLSS Frame Generation make 3x and 4x there, and 2x on RTX 20 and 30, which NVIDIA does not support.
+        public bool RtxBelow50 { get { return GeForceRtx(@"[234]0"); } }
+        public bool OlderRtx { get { return GeForceRtx(@"[23]0"); } }
+        bool GeForceRtx(string series)
+        {
+            string n = Name.ToUpperInvariant();
+            return Nvidia && n.IndexOf("QUADRO") < 0 && n.IndexOf("RTX PRO") < 0 && System.Text.RegularExpressions.Regex.IsMatch(n, @"RTX\s*" + series + @"\d\d(?!\d)");
+        }
         public bool Amd { get { return Name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || Name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0; } }
 
         public static Card Detect()
@@ -544,11 +553,16 @@ namespace Foxhound
                     new string[] { "Off", "FSR (FSR 4 where the driver offers it, else FSR 3.1)", "FSR 3.1" },
                     "AMD FSR upscales the program's scene on the PC, on any card and both profiles, in the place of the program's own (which on the Series X profile upscales nothing). Used only when DLSS is off. FSR 4 runs only where AMD's driver offers it (Radeon RX 9000 with a current driver); elsewhere FSR 3.1 runs and the log says which. Needs AMD's FidelityFX upscaler DLL (amd_fidelityfx_upscaler_dx12.dll from AMD's FidelityFX SDK) in the fidelityfx folder beside victory.exe; it is not shipped here. With it, AMD FSR 3 frame generation also works on the Series X profile."),
                 new Opt("framegen", "Frame Generation", false, "0",
-                    card.Rtx50 ? new string[] { "0", "1", "3", "4", "5", "6", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
+                    card.Rtx50 ? new string[] { "0", "1", "3", "4", "5", "6", "fsr", "lossless" }
+                        : card.RtxBelow50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" }
+                        : new string[] { "0", "1", "fsr", "lossless" },
                     card.Rtx50
                         ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "5x (Multi Frame Generation, untested)", "6x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
+                        : card.RtxBelow50
+                        ? new string[] { "Off", card.OlderRtx ? "2x (MFG Unlocker mod, needs DLSS)" : "2x (needs DLSS)", "3x (MFG Unlocker mod, needs DLSS)", "4x (MFG Unlocker mod, needs DLSS)", "AMD FSR, 2x (needs DLSS or FSR upscaling)", "Lossless Scaling (start it yourself)" }
                         : new string[] { "Off", "On (RTX 40 or later, needs DLSS)", "AMD FSR, 2x (needs DLSS or FSR upscaling)", "Lossless Scaling (start it yourself)" },
                     "DLSS Frame Generation: frames between the program's are made by the card (smoother, not more responsive; best from a steady 30 fps up). Needs DLSS on, hardware-accelerated GPU scheduling in Windows, and full screen (in a window it shows no extra frames). 3x to 6x (RTX 50 only) are DLSS Multi Frame Generation, not tested here; the game asks for no more than the card and driver report, so a choice above that gives what they offer. " +
+                    "MFG Unlocker (RTX 20, 30 and 40): 3x and 4x, and 2x on RTX 20 and 30, load MFG Unlocker, a mod by dashdogy (github.com/dashdogy/MFG-Unlocker, MIT licence) that lets DLSS Frame Generation make more frames than NVIDIA allows on the card. victory.exe downloads its pinned release once into %LOCALAPPDATA%\\victory\\mfg-unlocker, keeps it only when its checksum is the one checked here, and loads it before Streamline; nothing is put beside the game. NVIDIA does not support this: a frame rate that falls, or Frame Generation that stops and starts, means the card is short of time for it (choose 2x or Off). MFG_UNLOCKER=0 in the extra switches keeps it off. " +
                     "AMD FSR frame generation (FSR 4 where AMD's driver offers it, on Radeon RX 9000; FSR 3 elsewhere, and the log says which): frames between the program's made in the game from its depth and motion vectors, with the picture without the interface (any card; it needs DLSS or FSR upscaling on either profile, which feeds it: without one the game can stop on its own check, so it stays off and the log says why. AMD and Intel cards have no DLSS: choose FSR upscaling). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside victory.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the program stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
@@ -670,6 +684,7 @@ namespace Foxhound
             "VICTORY_STALE_TEXTURES", "VICTORY_FLIP_REQUEUE", "VICTORY_TEXTURE_LOOK_MS", "VICTORY_NEUTRAL_ALPHA", "VICTORY_QUERIES",
             "VICTORY_CARD_STEPS_ASIDE",
             "VICTORY_KEEP_SHOWN", "VICTORY_PRESSURE_RELATIVE", "VICTORY_QUEUE_SNAPSHOT", "VICTORY_TEXTURE_STAGE_MS",
+            "VICTORY_MFG_UNLOCKER",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -780,8 +795,11 @@ namespace Foxhound
                 if (fg == "1" || fg == "3" || fg == "4" || fg == "5" || fg == "6")
                 {
                     env["VICTORY_FRAMEGEN"] = "1";
-                    // 3x to 6x: Multi Frame Generation, RTX 50 only (the layer asks no more than the card can).
-                    if (fg != "1" && card.Rtx50) env["VICTORY_FRAMEGEN_FRAMES"] = fg;
+                    // 3x to 6x: Multi Frame Generation, RTX 50 cards; 3x and 4x on RTX 20, 30 and 40 through MFG Unlocker,
+                    // which victory.exe loads before Streamline (the layer asks no more than the card can).
+                    if (fg != "1" && (card.Rtx50 || card.RtxBelow50)) env["VICTORY_FRAMEGEN_FRAMES"] = fg;
+                    // 2x on RTX 20 and 30 needs it too (NVIDIA's Frame Generation starts at RTX 40).
+                    if (fg != "1" && card.RtxBelow50 || fg == "1" && card.OlderRtx) env["VICTORY_MFG_UNLOCKER"] = "1";
                 }
             }
             double limit;
@@ -1029,7 +1047,7 @@ namespace Foxhound
                 if (series >= 40 && card.Gb > 0 && card.Gb < 10)
                     notes.Add("Frame Generation stays off: it is meant for a game that already renders a steady 30 fps, which cards with under 10 GB of memory were not shown to hold. Leave it off unless the statistics panel shows 30 rendered fps in busy scenes.");
                 else if (series >= 40)
-                    notes.Add("Frame Generation is left off. Turn it on only if the game already renders a steady 30 fps without it (the statistics panel shows the rendered rate); it then shows 60 (tested on a 12 GB card: 30 rendered, 60 shown) and needs some card memory of its own.");
+                    notes.Add("Frame Generation is left off. Turn it on only if the game already renders a steady 30 fps without it (the statistics panel shows the rendered rate); it then shows 60 (tested on a 12 GB card: 30 rendered, 60 shown) and needs some card memory of its own." + (card.RtxBelow50 ? " On this card 3x and 4x are offered through the MFG Unlocker mod." : ""));
                 picks.Add(new KeyValuePair<string, string>("framegen", generate ? "1" : "0"));
             }
             else if (card.Nvidia && series >= 20 && Settings.StreamlineDir(store).Length == 0)
