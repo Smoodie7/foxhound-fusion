@@ -1794,6 +1794,14 @@ namespace Foxhound
             catch (InvalidOperationException) { }
         }
 
+        // The time left at the rate so far, said for the loading window ("about 3 minutes left").
+        static string TimeLeft(double spent, int done, int all)
+        {
+            if (done <= 0 || spent < 3) return "time left not known yet";
+            double left = spent * Math.Max(0, all - done) / done;
+            return left >= 90 ? string.Format("about {0:0} minutes left", left / 60) : string.Format("about {0:0} s left", left);
+        }
+
         void Stage(string stage, string detail, int done, int total)
         {
             Ui(delegate { if (loading != null) loading.Show_(stage, detail, done, total); });
@@ -1833,14 +1841,21 @@ namespace Foxhound
                     int.TryParse(store.Get("shader_total", "0"), out total);
                     // The supported build has 25,758 (before a first pass has counted them here).
                     if (total == 0) total = 25758;
-                    int last = 0;
+                    int last = 0, first = -1;
+                    DateTime firstAt = DateTime.Now;
                     Stage("Translating the title's shaders", "Once per version of Foxhound and set of switches: a few minutes.", -1, 0);
                     int code = RunTool("shaders \"" + Path.GetDirectoryName(exe) + "\"", toolEnv, prepLog, delegate(string line)
                     {
                         Match m = Regex.Match(line, @"^(\d+) shaders in the cache");
                         if (!m.Success) return;
                         last = int.Parse(m.Groups[1].Value);
-                        Stage("Translating the title's shaders", string.Format("{0:N0} shaders done, {1:0} s. Once per version of Foxhound and set of switches.", last, (DateTime.Now - began).TotalSeconds), last, total);
+                        // The share done and the time left at the rate since the first count (those of a stopped pass
+                        // are in the cache already). The total is the last pass's, so it is about; past it, none.
+                        if (first < 0) { first = last; firstAt = DateTime.Now; }
+                        string share = last < total
+                            ? string.Format("{0:N0} of about {1:N0} ({2:0}%), {3}", last, total, 100.0 * last / total, TimeLeft((DateTime.Now - firstAt).TotalSeconds, last - first, total - first))
+                            : string.Format("{0:N0} done, {1:0} s", last, (DateTime.Now - began).TotalSeconds);
+                        Stage("Translating the title's shaders", share + ". Once per version of Foxhound and set of switches.", last, total);
                     });
                     if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
                     if (code != 0) { Ui(delegate { BackToLauncher("The shaders could not be translated (see prepare.log under Logs). Is the game folder right?"); }); return; }
@@ -1860,7 +1875,7 @@ namespace Foxhound
                     int done = int.Parse(m.Groups[1].Value), all = int.Parse(m.Groups[2].Value);
                     double spent = (DateTime.Now - began).TotalSeconds;
                     double left = done > 0 ? spent * (all - done) / done : 0;
-                    string rest = left >= 90 ? string.Format("about {0:0} minutes left", left / 60) : string.Format("about {0:0} s left", left);
+                    string rest = TimeLeft(spent, done, all);
                     string slow = left >= 600 ? " The graphics driver is compiling them anew (after an update, or the first time from this folder). Skip starts the game now; they are then compiled as scenes need them, with a slow picture at first." : "";
                     Stage("Compiling pipelines", string.Format("{0:N0} of {1:N0}, {2}.", done, all, rest) + slow, done, all);
                 });
