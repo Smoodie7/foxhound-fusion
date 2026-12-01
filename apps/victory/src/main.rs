@@ -7,6 +7,8 @@
 mod agility;
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod mfg;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -160,6 +162,13 @@ enum Command {
     /// this program: Windows 10 needs it (see agility.rs).
     #[cfg(windows)]
     GetD3d12,
+    /// Fetch MFG Unlocker (github.com/dashdogy/MFG-Unlocker, someone else's
+    /// mod, release v1.7.2 pinned and checked) into
+    /// `%LOCALAPPDATA%\victory\mfg-unlocker`: DLSS Frame Generation 3x and 4x
+    /// on RTX 20, 30 and 40 cards (see mfg.rs). The launcher's Frame
+    /// Generation 3x or 4x fetches it by itself.
+    #[cfg(windows)]
+    GetMfg,
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -253,6 +262,9 @@ fn main() -> Result<()> {
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
+            // Before the layer makes its device or loads Streamline (as the mods below).
+            #[cfg(windows)]
+            mfg::load();
             load_mods();
             run::run(&exe, unimplemented, strict, execute, console)
         }
@@ -261,6 +273,8 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         #[cfg(windows)]
         Command::GetD3d12 => agility::get_d3d12(),
+        #[cfg(windows)]
+        Command::GetMfg => mfg::get(),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output

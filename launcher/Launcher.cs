@@ -351,6 +351,15 @@ namespace Foxhound
         public bool Nvidia { get { return Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0; } }
         // DLSS Multi Frame Generation (3x, 4x): GeForce RTX 50 cards.
         public bool Rtx50 { get { return Nvidia && System.Text.RegularExpressions.Regex.IsMatch(Name, @"RTX\s*50\d\d"); } }
+        // GeForce RTX 20, 30 and 40 cards (not Quadro or RTX PRO): MFG Unlocker, someone else's mod (github.com/dashdogy/MFG-Unlocker,
+        // MIT), lets DLSS Frame Generation make 3x and 4x there, and 2x on RTX 20 and 30, which NVIDIA does not support.
+        public bool RtxBelow50 { get { return GeForceRtx(@"[234]0"); } }
+        public bool OlderRtx { get { return GeForceRtx(@"[23]0"); } }
+        bool GeForceRtx(string series)
+        {
+            string n = Name.ToUpperInvariant();
+            return Nvidia && n.IndexOf("QUADRO") < 0 && n.IndexOf("RTX PRO") < 0 && System.Text.RegularExpressions.Regex.IsMatch(n, @"RTX\s*" + series + @"\d\d(?!\d)");
+        }
         public bool Amd { get { return Name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || Name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0; } }
 
         public static Card Detect()
@@ -455,11 +464,14 @@ namespace Foxhound
                     new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
                     "NVIDIA RTX cards, both profiles (on Series S it takes the place of the title's own upscaling to 1080p). Needs the folder of NVIDIA's Streamline SDK (set above; NVIDIA's licence does not let it be shipped here). A smaller scene is less work for the card; where the processor is the limit it changes nothing."),
                 new Opt("framegen", "Frame Generation", false, "0",
-                    card.Rtx50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
+                    card.Rtx50 || card.RtxBelow50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
                     card.Rtx50
                         ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
+                        : card.RtxBelow50
+                        ? new string[] { "Off", card.OlderRtx ? "2x (MFG Unlocker mod, needs DLSS)" : "2x (needs DLSS)", "3x (MFG Unlocker mod, needs DLSS)", "4x (MFG Unlocker mod, needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
                         : new string[] { "Off", "On (RTX 40 or later, needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" },
                     "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on, hardware-accelerated GPU scheduling in Windows, and full screen (in a window it shows no extra frames). 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation, not tested here. " +
+                    "MFG Unlocker (RTX 20, 30 and 40): 3x and 4x, and 2x on RTX 20 and 30, load MFG Unlocker, a mod by dashdogy (github.com/dashdogy/MFG-Unlocker, MIT licence) that lets DLSS Frame Generation make more frames than NVIDIA allows on the card. victory.exe downloads its pinned release once into %LOCALAPPDATA%\\victory\\mfg-unlocker, keeps it only when its checksum is the one checked here, and loads it before Streamline; nothing is put beside the game. NVIDIA does not support this: a frame rate that falls, or Frame Generation that stops and starts, means the card is short of time for it (choose 2x or Off). MFG_UNLOCKER=0 in the extra switches keeps it off. " +
                     "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside victory.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
@@ -540,6 +552,7 @@ namespace Foxhound
             "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
             "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_BVH_BUILDER", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
             "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR", "VICTORY_BCPACK_SAMPLES",
+            "VICTORY_MFG_UNLOCKER",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -587,8 +600,11 @@ namespace Foxhound
                 if (fg == "1" || fg == "3" || fg == "4")
                 {
                     env["VICTORY_FRAMEGEN"] = "1";
-                    // 3x and 4x: Multi Frame Generation, RTX 50 only (the layer asks no more than the card can).
-                    if (fg != "1" && card.Rtx50) env["VICTORY_FRAMEGEN_FRAMES"] = fg;
+                    // 3x and 4x: Multi Frame Generation, RTX 50 cards, and RTX 20, 30 and 40 through MFG Unlocker, which
+                    // victory.exe loads before Streamline (the layer asks no more than Streamline then says the card can).
+                    if (fg != "1" && (card.Rtx50 || card.RtxBelow50)) env["VICTORY_FRAMEGEN_FRAMES"] = fg;
+                    // 2x on RTX 20 and 30 needs it too (NVIDIA's Frame Generation starts at RTX 40).
+                    if (fg != "1" && card.RtxBelow50 || fg == "1" && card.OlderRtx) env["VICTORY_MFG_UNLOCKER"] = "1";
                 }
             }
             double limit;
@@ -790,7 +806,7 @@ namespace Foxhound
                 // call blocked about 67 ms a frame), cost 1.4 GB of card memory and smeared the interface when
                 // the picture without it was missing.
                 if (series >= 40)
-                    notes.Add("Frame Generation is left off: on the tested PC it dropped the game to 14 fps and smeared the interface. It can still be turned on by hand.");
+                    notes.Add("Frame Generation is left off: on the tested PC it dropped the game to 14 fps and smeared the interface. It can still be turned on by hand" + (card.RtxBelow50 ? " (3x and 4x on this card through the MFG Unlocker mod)." : "."));
                 picks.Add(new KeyValuePair<string, string>("framegen", generate ? "1" : "0"));
             }
             else if (card.Nvidia && series >= 20 && Settings.StreamlineDir(store).Length == 0)
