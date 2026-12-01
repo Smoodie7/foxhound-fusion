@@ -1,3 +1,32 @@
+# foxhound Fusion (working name): foxhound with VIctory Fusion's additions
+
+foxhound's main branch (0.8.2 and what came after it: its launcher, its loading window, its memory sizing by the
+card) with what VIctory Fusion added on VIctory-NVIDIA, carried over one by one where foxhound did not have it
+already, and kept on top of foxhound's main as it moves.
+
+| Added | What it does |
+| --- | --- |
+| Frame Generation 3x and 4x on RTX 20, 30 and 40 | The launcher's Frame Generation list offers 3x and 4x on those cards (and 2x on RTX 20 and 30) through MFG Unlocker, dashdogy's mod (MIT): victory.exe fetches its pinned release once into `%LOCALAPPDATA%\victory\mfg-unlocker`, checks it and loads it before Streamline. Not made or supported by NVIDIA. `MFG_UNLOCKER=0` in the extra switches keeps it off |
+| The light estimate's one bounce, on | `VICTORY_AMBIENT_ONCE=1` in the launcher's switches: no burned-white rooms or frosty floors (Smoodie7). `AMBIENT_ONCE=0`: as before |
+| Memory plan by the card and the PC | After VIctory-reloaded's measured profiles: windows in card memory the processor writes through Resizable BAR on 15 GB cards (and 11 GB cards in PCs under 24 GB of RAM), windows on 64 KiB in PCs under 24 GB of RAM. The extra switches override it |
+| Windows kept when they come back | Under memory pressure a window of title memory made again within 30 s of being let go waits 20 s, then 40 s, at most 60 s (#3723's idea). `VICTORY_WINDOW_BACKOFF=0`: as before |
+| Loading progress | The loading window says how far the shaders are ("12,345 of about 25,758 (48%), about 3 minutes left"), as it did for pipelines |
+| Texture filtering | A new launcher list: As the game, 8x or 16x anisotropic (Smoodie7's render/fidelity work, `VICTORY_ANISOTROPY`) |
+| The picture | sRGB planes read as plain, two planes composed in the scene's own format (no 8-bit banding), DLSS's near plane named as frame generation names it; `VICTORY_CHARACTER_WAIT=1` for skinned meshes that wait rather than vanish |
+
+Already in foxhound, so not carried over: the host texture sweep under host pressure (foxhound's sweep always
+follows the card's rule), card buffer and window copies sized by the card. Not carried over: the in-game shader
+line (foxhound has no in-game text; its loading window says it before the game starts), and VIctory-NVIDIA's
+shader translator fixes, mirrors and depth twins, whose code differs too much here to move without tests in the
+game.
+
+Before the first run of a new build the launcher translates the shaders and compiles the pipelines again (a few
+minutes). Back up your saves (`%LOCALAPPDATA%\victory\data`).
+
+foxhound's README follows.
+
+---
+
 # foxhound
 
 A fork of an open-source compatibility layer (see *Credits*) that runs an Xbox Series title
