@@ -432,14 +432,15 @@ namespace Foxhound
         public bool Nvidia { get { return Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0; } }
         // DLSS Multi Frame Generation (3x to 6x): GeForce RTX 50 cards.
         public bool Rtx50 { get { return Nvidia && System.Text.RegularExpressions.Regex.IsMatch(Name, @"RTX\s*50\d\d"); } }
-        // GeForce RTX 20, 30 and 40 cards (not Quadro or RTX PRO): MFG Unlocker, someone else's mod (github.com/dashdogy/MFG-Unlocker,
+        // GeForce RTX 20, 30 and 40 cards, desktop and laptop (not the workstation cards, whose names such as "RTX 4000 Ada"
+        // or "RTX 2000 Ada" would otherwise read as one): MFG Unlocker, someone else's mod (github.com/dashdogy/MFG-Unlocker,
         // MIT), lets DLSS Frame Generation make 3x and 4x there, and 2x on RTX 20 and 30, which NVIDIA does not support.
         public bool RtxBelow50 { get { return GeForceRtx(@"[234]0"); } }
         public bool OlderRtx { get { return GeForceRtx(@"[23]0"); } }
         bool GeForceRtx(string series)
         {
             string n = Name.ToUpperInvariant();
-            return Nvidia && n.IndexOf("QUADRO") < 0 && n.IndexOf("RTX PRO") < 0 && System.Text.RegularExpressions.Regex.IsMatch(n, @"RTX\s*" + series + @"\d\d(?!\d)");
+            return Nvidia && n.IndexOf("GEFORCE") >= 0 && System.Text.RegularExpressions.Regex.IsMatch(n, @"RTX\s*" + series + @"\d\d(?!\d)");
         }
         public bool Amd { get { return Name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || Name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0; } }
 
