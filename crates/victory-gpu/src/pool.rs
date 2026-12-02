@@ -538,10 +538,9 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// and crediting them as room let the queue fill the card past its budget
 /// while the holes they left could not be taken yet.
 pub(crate) fn texture_room() -> u64 {
-    let pool = lock(&TEXTURES);
-    (pool.blocks() as u64 * texture_block())
-        .saturating_sub(HELD.load(Ordering::Relaxed))
-        .saturating_sub(pool.resting_bytes)
+    // A piece leaves the free ranges before its driver allocation is published
+    // in HELD. It returns to those ranges only after it has rested.
+    lock(&TEXTURES).blocks.iter().flatten().map(|block| block.free.1).sum()
 }
 
 /// For the frame-rate line: the texture blocks in the card's memory and what
@@ -1375,6 +1374,32 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and an isolated texture pool"]
+    fn unpublished_texture_reservations_are_not_free_room() {
+        let host = crate::host::host().expect("requires a D3D12 device");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 128, Height: 128,
+            DepthOrArraySize: 1, MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        // Keep the block live across the return and the reclaim.
+        let _anchor = unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }.unwrap();
+        let before = texture_room();
+        let tick = now();
+        let (piece, _, _) = lock(&TEXTURES).take_with(1 << 20, 65536, tick, Ripe::ALL, false, false,
+            || unreachable!("only existing holes")).unwrap();
+        // Reserved, but CreatePlacedResource has not returned a published texture yet.
+        assert_eq!(texture_room(), before - piece.len);
+        lock(&TEXTURES).give(piece, tick);
+        lock(&TEXTURES).reclaim(tick + REST - 1, SPARE_KEPT, false);
+        assert_eq!(texture_room(), before - (1 << 20));
+        lock(&TEXTURES).reclaim(tick + REST, SPARE_KEPT, false);
+        assert_eq!(texture_room(), before);
     }
 
     #[test]
