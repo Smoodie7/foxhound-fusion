@@ -2748,17 +2748,32 @@ mod tests {
             let source = elsewhere.as_mut_ptr() as u64;
             let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
             create_sampler(std::ptr::null(), &sampler, source);
-            // SAFETY: the heap slot and source both hold 16 descriptor bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source as *const u8,
-                    memory.cast::<u8>().add(5 * 16),
-                    16,
-                )
-            };
-            assert!(!host.made(5));
-            sync_heaps();
-            assert!(host.made(5));
+            // Other tests' rounds sync every heap, this one too, and a round of
+            // theirs may have taken its page and still be at it (as
+            // `cleared_before_made` notes of its own slot): the copy is tried
+            // again, 2 ms apart, until a round finds it.
+            for attempt in 1.. {
+                // SAFETY: the heap slot and source both hold 16 descriptor bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source as *const u8,
+                        memory.cast::<u8>().add(5 * 16),
+                        16,
+                    )
+                };
+                if attempt == 1 {
+                    assert!(!host.made(5), "a record copied as bytes waits for a round");
+                }
+                sync_heaps();
+                if host.made(5) {
+                    break;
+                }
+                assert!(
+                    attempt < 100,
+                    "a record copied as bytes was not made at the next sync"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
