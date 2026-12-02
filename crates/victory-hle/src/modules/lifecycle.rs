@@ -258,70 +258,204 @@ fn keep_awake() {
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) };
 }
 
-/// `VICTORY_DISPLAY` (the launcher's "Display"): `fullscreen`, a window
-/// without a frame that fills its monitor; `borderless`, without a frame at
-/// the picture's size (smaller where the monitor is), centred; anything else,
-/// the window as the title made it. Fullscreen presentation fits the picture
-/// inside the monitor when their aspect ratios differ. Applied to the title's
-/// first top-level window it brings to the front (the first it makes is not
-/// that one: run soak1 kept its title bar), 3 s after that and again at 10 s:
-/// the title gives it its size in its first seconds. (The launcher did this
-/// from its own process before, changing another program's window: one of the
-/// things antivirus programs count against an unsigned program.)
+/// `VICTORY_DISPLAY` (the launcher's "Display"), read once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Display {
+    /// Anything else: the window as the title made it.
+    Title,
+    /// `fullscreen`: a window without a frame that fills its monitor.
+    Fill,
+    /// `borderless`: without a frame at the picture's size (smaller where the
+    /// monitor is), centred.
+    Borderless,
+}
+
+fn display() -> Display {
+    static MODE: std::sync::OnceLock<Display> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DISPLAY").as_deref() {
+        Ok("fullscreen") => Display::Fill,
+        Ok("borderless") => Display::Borderless,
+        _ => Display::Title,
+    })
+}
+
+/// The title window [`display_later`] took (0: none yet).
+static SHOWN: AtomicUsize = AtomicUsize::new(0);
+
+/// Set by the first placement of [`SHOWN`]: from then on it keeps its place
+/// and its missing frame ([`window_proc`]), whatever the title asks.
+static PLACED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `hwnd` is the placed window that keeps its place.
+fn kept(hwnd: HWND) -> bool {
+    PLACED.load(Ordering::Acquire) && SHOWN.load(Ordering::Acquire) == hwnd as usize
+}
+
+/// Fullscreen presentation fits the picture inside the monitor when their
+/// aspect ratios differ. Applied to the title's first top-level window it
+/// brings to the front (the first it makes is not that one: run soak1 kept its
+/// title bar), 3 s after that and again at 10 s: the title gives it its size in
+/// its first seconds. A window taken before that is gone or hidden by then (a
+/// splash screen) gives way to the next one brought to the front. After the
+/// first placement the window holds it: a size or a frame the title (or
+/// Windows, on a change of display mode or scaling) gives it later is put back
+/// at once, so a late resize no longer leaves it smaller than the monitor.
+/// (The launcher did this from its own process before, changing another
+/// program's window: one of the things antivirus programs count against an
+/// unsigned program.)
 fn display_later(hwnd: HWND) {
-    static FIRST: AtomicBool = AtomicBool::new(true);
-    let Ok(mode) = std::env::var("VICTORY_DISPLAY") else { return };
-    if !matches!(mode.as_str(), "fullscreen" | "borderless") || !FIRST.swap(false, Ordering::Relaxed) {
+    if display() == Display::Title || !top_level(hwnd) {
         return;
     }
     let at = hwnd as usize;
+    let before = SHOWN.load(Ordering::Acquire);
+    // SAFETY: a plain query; a handle that is gone reads as not visible.
+    if before == at || (before != 0 && unsafe { wm::IsWindowVisible(before as HWND) } != 0) {
+        return;
+    }
+    if SHOWN.compare_exchange(before, at, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    PLACED.store(false, Ordering::Release);
     let _ = std::thread::Builder::new().name("victory-display".into()).spawn(move || {
         for (wait, front) in [(3, true), (7, false)] {
             std::thread::sleep(Duration::from_secs(wait));
+            if SHOWN.load(Ordering::Acquire) != at {
+                return;
+            }
             // SAFETY: plain calls on the title's window; one that is gone
             // is left alone.
-            unsafe { apply_display(at as HWND, mode == "fullscreen", front) };
+            unsafe { apply_display(at as HWND, front) };
         }
     });
 }
 
-unsafe fn apply_display(hwnd: HWND, fill: bool, front: bool) {
-    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+/// A window of the title's own (not a child, not a tool window).
+fn top_level(hwnd: HWND) -> bool {
+    // SAFETY: plain queries on a window handle.
+    unsafe {
+        let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32;
+        let ex = wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE) as u32;
+        style & wm::WS_CHILD == 0 && ex & wm::WS_EX_TOOLWINDOW == 0
+    }
+}
+
+/// The styles a placed window keeps of what it had: its state and clipping,
+/// nothing that draws a frame (title bar, sizing border, edges).
+fn frameless(style: u32) -> u32 {
+    let kept = wm::WS_MINIMIZE | wm::WS_VISIBLE | wm::WS_DISABLED | wm::WS_CLIPCHILDREN;
+    style & kept | wm::WS_POPUP | wm::WS_CLIPSIBLINGS
+}
+
+/// Extended styles without the edges Windows draws around a window.
+fn edgeless(ex: u32) -> u32 {
+    ex & !(wm::WS_EX_DLGMODALFRAME | wm::WS_EX_WINDOWEDGE | wm::WS_EX_CLIENTEDGE | wm::WS_EX_STATICEDGE)
+}
+
+/// Where a placed window goes on `monitor`: all of it ([`Display::Fill`]), or
+/// a picture of `client` pixels (at least 320x180), smaller where the monitor
+/// is, centred.
+fn placement(monitor: &RECT, client: Option<(i32, i32)>) -> RECT {
+    let (aw, ah) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
+    let (w, h) = match client {
+        None => (aw, ah),
+        Some((cw, ch)) => {
+            let (cw, ch) = (f64::from(cw.max(320)), f64::from(ch.max(180)));
+            let fit = (f64::from(aw) / cw).min(f64::from(ah) / ch).min(1.0);
+            ((cw * fit) as i32, (ch * fit) as i32)
+        }
+    };
+    let (left, top) = (monitor.left + (aw - w) / 2, monitor.top + (ah - h) / 2);
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
+/// The whole of the monitor that holds most of `area` (the nearest one if
+/// none does).
+fn monitor_of(area: &RECT) -> Option<RECT> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
+    // SAFETY: an out structure of the size it says.
+    unsafe {
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        (GetMonitorInfoW(MonitorFromRect(area, MONITOR_DEFAULTTONEAREST), &mut info) != 0).then_some(info.rcMonitor)
+    }
+}
+
+/// Places `hwnd` as [`display`] says and from then on keeps it there. A
+/// maximized window is restored first (else Windows puts it back over the
+/// work area, under the taskbar, and restores it to its old size later); a
+/// minimized one only loses its frame and takes its place when it comes back.
+unsafe fn apply_display(hwnd: HWND, front: bool) {
     // SAFETY: (the caller's) a window handle, checked first; out
     // structures of the sizes the calls take.
     unsafe {
         if wm::IsWindow(hwnd) == 0 {
             return;
         }
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+        if wm::IsZoomed(hwnd) != 0 {
+            wm::ShowWindow(hwnd, wm::SW_RESTORE);
+        }
+        let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32;
+        let ex = wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE) as u32;
+        // Before the styles change: from here on `window_proc` holds them.
+        PLACED.store(true, Ordering::Release);
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, frameless(style) as isize);
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE, edgeless(ex) as isize);
+        if wm::IsIconic(hwnd) != 0 {
+            wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, wm::SWP_FRAMECHANGED | wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOZORDER);
             return;
         }
-        let m = info.rcMonitor;
-        let (aw, ah) = (m.right - m.left, m.bottom - m.top);
-        let (w, h) = if fill {
-            (aw, ah)
-        } else {
+        let mut now: RECT = std::mem::zeroed();
+        wm::GetWindowRect(hwnd, &mut now);
+        let Some(monitor) = monitor_of(&now) else { return };
+        let client = (display() == Display::Borderless).then(|| {
             let mut c: RECT = std::mem::zeroed();
             wm::GetClientRect(hwnd, &mut c);
-            let (cw, ch) = (f64::from(c.right.max(320)), f64::from(c.bottom.max(180)));
-            let fit = (f64::from(aw) / cw).min(f64::from(ah) / ch).min(1.0);
-            ((cw * fit) as i32, (ch * fit) as i32)
-        };
-        wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, (wm::WS_POPUP | wm::WS_VISIBLE | wm::WS_CLIPSIBLINGS) as isize);
-        wm::SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            m.left + (aw - w) / 2,
-            m.top + (ah - h) / 2,
-            w,
-            h,
-            wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
-        );
+            (c.right, c.bottom)
+        });
+        let to = placement(&monitor, client);
+        wm::SetWindowPos(hwnd, std::ptr::null_mut(), to.left, to.top, to.right - to.left, to.bottom - to.top, wm::SWP_FRAMECHANGED);
         if front {
             wm::SetForegroundWindow(hwnd);
         }
+    }
+}
+
+/// [`Display::Fill`]: a move or a resize of the placed window (the title's, or
+/// Windows' on a change of display mode or scaling) is made the whole monitor
+/// it lands on. Not while it is minimized, nor the move that minimizes it.
+///
+/// # Safety
+/// `pos` is the `WINDOWPOS` of a `WM_WINDOWPOSCHANGING` for `hwnd`.
+unsafe fn hold_fill(hwnd: HWND, pos: *mut wm::WINDOWPOS) {
+    let both = wm::SWP_NOMOVE | wm::SWP_NOSIZE;
+    // SAFETY: (the caller's) the message's own structure; plain queries.
+    unsafe {
+        let pos = &mut *pos;
+        if pos.flags & both == both || wm::IsIconic(hwnd) != 0 || pos.x <= -32000 {
+            return;
+        }
+        let mut now: RECT = std::mem::zeroed();
+        wm::GetWindowRect(hwnd, &mut now);
+        let (x, y) = if pos.flags & wm::SWP_NOMOVE != 0 { (now.left, now.top) } else { (pos.x, pos.y) };
+        let (w, h) = if pos.flags & wm::SWP_NOSIZE != 0 { (now.right - now.left, now.bottom - now.top) } else { (pos.cx, pos.cy) };
+        let Some(m) = monitor_of(&RECT { left: x, top: y, right: x + w, bottom: y + h }) else { return };
+        (pos.x, pos.y, pos.cx, pos.cy) = (m.left, m.top, m.right - m.left, m.bottom - m.top);
+        pos.flags &= !both;
+    }
+}
+
+/// A frame the title gives the placed window back is taken away again.
+///
+/// # Safety
+/// `change` is the `STYLESTRUCT` of a `WM_STYLECHANGING` whose `which` it is.
+unsafe fn hold_frameless(which: WPARAM, change: *mut wm::STYLESTRUCT) {
+    // SAFETY: (the caller's) the message's own structure.
+    let change = unsafe { &mut *change };
+    match which as i32 {
+        wm::GWL_STYLE => change.styleNew = frameless(change.styleNew),
+        wm::GWL_EXSTYLE => change.styleNew = edgeless(change.styleNew),
+        _ => {}
     }
 }
 
@@ -452,14 +586,33 @@ extern "system" fn window_proc(
         return 0;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
-    unsafe {
+    let result = unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
             wm::RemovePropW(hwnd, TITLE_PROC);
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    };
+    // The placed window keeps its place and its missing frame ([`display_later`]):
+    // after the title's procedure, so its say (or `DefWindowProc`'s limits)
+    // comes first and ours last.
+    if matches!(message, wm::WM_WINDOWPOSCHANGING | wm::WM_STYLECHANGING | wm::WM_DISPLAYCHANGE) && kept(hwnd) {
+        // SAFETY: each message's own structure, as the system sends it.
+        unsafe {
+            match message {
+                wm::WM_WINDOWPOSCHANGING if display() == Display::Fill => hold_fill(hwnd, lparam as *mut wm::WINDOWPOS),
+                wm::WM_STYLECHANGING => hold_frameless(wparam, lparam as *mut wm::STYLESTRUCT),
+                // A new display mode: placed again on the monitor as it is now.
+                wm::WM_DISPLAYCHANGE => apply_display(hwnd, false),
+                _ => {}
+            }
+        }
     }
+    if message == wm::WM_NCDESTROY {
+        let _ = SHOWN.compare_exchange(hwnd as usize, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+    result
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -572,13 +725,14 @@ pub fn dpi_aware() {
     if std::env::var_os("VICTORY_DPI_AWARE").is_none_or(|v| v != "1") {
         return;
     }
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
     const PER_MONITOR_V2: isize = -4;
-    // SAFETY: user32 is loaded in every GUI process; the function, if it is
+    // SAFETY: user32 is linked into this process (the window calls), so it is
+    // the loaded one, not one looked for by name; the function, if it is
     // there, takes one handle-sized value and returns a BOOL.
     let done = unsafe {
-        let user32 = LoadLibraryA(c"user32.dll".as_ptr().cast());
+        let user32 = GetModuleHandleW(w!("user32.dll"));
         if user32.is_null() {
             false
         } else {
@@ -602,7 +756,7 @@ pub fn dpi_aware() {
 /// replaces to be gone, so the two never share the title's files.
 pub fn wait_for_previous() {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    use windows_sys::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
     let Some(handle) = std::env::var(RELAUNCHED_FROM)
         .ok()
         .and_then(|h| h.parse::<usize>().ok())
@@ -612,8 +766,15 @@ pub fn wait_for_previous() {
     // SAFETY: removing our own variable before any other thread reads it.
     unsafe { std::env::remove_var(RELAUNCHED_FROM) };
     let handle = handle as HANDLE;
-    // SAFETY: the inherited process handle the previous process gave us.
+    // SAFETY: the inherited process handle the previous process gave us; a
+    // value that is not a process handle of ours (the variable set by someone
+    // else) is neither waited for nor closed, since closing it could close a
+    // handle this process uses.
     unsafe {
+        if GetProcessId(handle) == 0 {
+            tracing::warn!("{RELAUNCHED_FROM} is not a process handle: not waited for");
+            return;
+        }
         WaitForSingleObject(handle, 30_000);
         CloseHandle(handle);
     }
@@ -699,6 +860,61 @@ mod tests {
         let r: Routine = recording_routine;
         constrain_then_suspend(&[(1, r, 10), (2, r, 11)], &[(3, r, 20), (4, r, 21)]);
         assert_eq!(*CALLS.lock().unwrap(), [(10, 1), (11, 1), (20, 1), (21, 1)]);
+    }
+
+    #[test]
+    fn a_placed_window_has_no_frame_and_keeps_its_state() {
+        let titled = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE | wm::WS_MAXIMIZE;
+        assert_eq!(frameless(titled), wm::WS_POPUP | wm::WS_VISIBLE | wm::WS_CLIPSIBLINGS);
+        let minimized = wm::WS_CAPTION | wm::WS_MINIMIZE | wm::WS_CLIPCHILDREN;
+        assert_eq!(frameless(minimized), wm::WS_POPUP | wm::WS_MINIMIZE | wm::WS_CLIPCHILDREN | wm::WS_CLIPSIBLINGS);
+        assert_eq!(frameless(frameless(titled)), frameless(titled));
+        let ex = wm::WS_EX_WINDOWEDGE | wm::WS_EX_CLIENTEDGE | wm::WS_EX_APPWINDOW;
+        assert_eq!(edgeless(ex), wm::WS_EX_APPWINDOW);
+    }
+
+    #[test]
+    fn placements_fill_or_centre_on_their_monitor() {
+        // A second monitor to the left of the primary.
+        let m = RECT { left: -2560, top: 0, right: 0, bottom: 1440 };
+        let fill = placement(&m, None);
+        assert_eq!((fill.left, fill.top, fill.right, fill.bottom), (-2560, 0, 0, 1440));
+        let small = placement(&m, Some((1920, 1080)));
+        assert_eq!((small.left, small.top, small.right, small.bottom), (-2240, 180, -320, 1260));
+        // Larger than the monitor: shrunk to it, its shape kept.
+        let big = placement(&m, Some((3840, 2160)));
+        assert_eq!((big.left, big.top, big.right, big.bottom), (-2560, 0, 0, 1440));
+    }
+
+    /// The placed window's size and frame are put back when they are changed:
+    /// a resize to 640x360 still covers the whole monitor, a title bar given
+    /// back is taken away again.
+    #[test]
+    fn a_placed_window_keeps_the_whole_monitor() {
+        let class = w!("STATIC");
+        let hwnd = CreateWindowExW(0, class, w!("victory-place-test"), wm::WS_OVERLAPPEDWINDOW, 100, 100, 640, 360, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+        assert!(!hwnd.is_null());
+        SHOWN.store(hwnd as usize, Ordering::Release);
+        PLACED.store(true, Ordering::Release);
+        // SAFETY: our own window on this thread; the structure is a
+        // `WM_WINDOWPOSCHANGING`'s as Windows would send it.
+        unsafe {
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, wm::WS_OVERLAPPEDWINDOW as isize);
+            let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32;
+            assert_eq!(style & wm::WS_CAPTION, 0, "the title bar came back: {style:#x}");
+            assert_ne!(style & wm::WS_POPUP, 0);
+            let mut pos = wm::WINDOWPOS { hwnd, hwndInsertAfter: std::ptr::null_mut(), x: 100, y: 100, cx: 640, cy: 360, flags: wm::SWP_NOZORDER };
+            hold_fill(hwnd, &mut pos);
+            let m = monitor_of(&RECT { left: 100, top: 100, right: 740, bottom: 460 }).expect("a monitor");
+            assert_eq!((pos.x, pos.y, pos.cx, pos.cy), (m.left, m.top, m.right - m.left, m.bottom - m.top));
+            // The move that minimizes it is left alone.
+            let mut away = wm::WINDOWPOS { x: -32000, y: -32000, cx: 160, cy: 28, ..pos };
+            hold_fill(hwnd, &mut away);
+            assert_eq!((away.x, away.cx), (-32000, 160));
+            wm::DestroyWindow(hwnd);
+        }
+        assert_eq!(SHOWN.load(Ordering::Acquire), 0, "a destroyed window is let go");
+        PLACED.store(false, Ordering::Release);
     }
 
     #[test]

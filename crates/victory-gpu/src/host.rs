@@ -12773,7 +12773,8 @@ impl Host {
         // differently shaped fullscreen display that would stretch it, so
         // compose into a monitor-sized buffer with black bars instead.
         let source_size = (desc.Width as u32, desc.Height);
-        let target_size = fullscreen_output_size(source_size);
+        let shown_on = self.presenter.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.hwnd);
+        let target_size = fullscreen_output_size(source_size, shown_on);
         let fit = target_size.map_or([1.0, 1.0], |output| {
             crate::compose::fit_span(source_size, output)
         });
@@ -13323,9 +13324,11 @@ fn bars_failed<T>() -> Option<T> {
 /// (a test): the monitor is taken to be that size, so the bars and frame
 /// generation with them can be seen on a 16:9 monitor (Windows then squeezes
 /// the result into the window). After a failure to draw the bars
-/// ([`bars_failed`]), none for the rest of the session.
-fn fullscreen_output_size(source: (u32, u32)) -> Option<(u32, u32)> {
-    static MONITOR: OnceLock<((u32, u32), (u32, u32))> = OnceLock::new();
+/// ([`bars_failed`]), none for the rest of the session. The monitor is that of
+/// `hwnd`, the swap chain's window (the title's before there is one), as it
+/// is now ([`monitor_sizes_now`]): moved to another monitor or given another
+/// display mode, the bars follow.
+fn fullscreen_output_size(source: (u32, u32), hwnd: Option<HWND>) -> Option<(u32, u32)> {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     static AS: OnceLock<Option<(u32, u32)>> = OnceLock::new();
     if !*ENABLED.get_or_init(|| {
@@ -13361,34 +13364,62 @@ fn fullscreen_output_size(source: (u32, u32)) -> Option<(u32, u32)> {
     // monitor's own.)
     let (monitor, mode) = if let Some(size) = pretend {
         (size, size)
-    } else if let Some(&sizes) = MONITOR.get() {
-        sizes
     } else {
-        let hwnd = title_window()?;
-        let sizes = monitor_sizes(hwnd)?;
-        if sizes.0 != sizes.1 {
-            tracing::info!(
-                seen = ?sizes.0,
-                mode = ?sizes.1,
-                "the monitor: this process sees it scaled (not DPI aware); its shape is taken from its mode"
-            );
-        }
-        let _ = MONITOR.set(sizes);
-        sizes
+        monitor_sizes_now(hwnd)?
     };
     if same_shape(source, mode) { None } else { Some(monitor) }
 }
 
-/// The monitor of `hwnd`: its size as this process sees it (scaled by
-/// Windows' display scale, the process not being DPI aware), and its mode in
-/// pixels (`EnumDisplaySettingsW`; the first where there is none).
-fn monitor_sizes(hwnd: HWND) -> Option<((u32, u32), (u32, u32))> {
-    use windows::Win32::Graphics::Gdi::{
-        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
-        MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
-    };
-    // SAFETY: the queries fill correctly sized structures of ours, for a live
-    // window handle's monitor; the device name is the one they gave.
+/// [`monitor_sizes`] of `hwnd`, asked of Windows again at most once a second
+/// (a present asks every frame): which monitor the window is on and its area
+/// are looked at then, and its mode read again only when they changed.
+fn monitor_sizes_now(hwnd: Option<HWND>) -> Option<((u32, u32), (u32, u32))> {
+    struct Seen {
+        checked_ms: u64,
+        monitor: Monitor,
+        sizes: ((u32, u32), (u32, u32)),
+    }
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let now = now_ms();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = seen.as_ref().filter(|s| now.saturating_sub(s.checked_ms) < 1_000) {
+        return Some(s.sizes);
+    }
+    let monitor = monitor_of(hwnd.or_else(title_window)?)?;
+    if let Some(s) = seen.as_mut().filter(|s| s.monitor.same(&monitor)) {
+        s.checked_ms = now;
+        return Some(s.sizes);
+    }
+    let sizes = monitor_sizes(&monitor)?;
+    tracing::info!(
+        seen = ?sizes.0,
+        mode = ?sizes.1,
+        "the monitor the picture is shown on{}",
+        if sizes.0 != sizes.1 { " (seen scaled: not DPI aware; its shape is taken from its mode)" } else { "" }
+    );
+    *seen = Some(Seen { checked_ms: now, monitor, sizes });
+    Some(sizes)
+}
+
+/// A monitor as Windows names it, with its area as this process sees it.
+struct Monitor {
+    handle: isize,
+    area: [i32; 4],
+    device: [u16; 32],
+}
+
+impl Monitor {
+    /// The same monitor, of the same area (a new display mode or scale changes it).
+    fn same(&self, other: &Monitor) -> bool {
+        self.handle == other.handle && self.area == other.area
+    }
+}
+
+/// The monitor that holds most of `hwnd`.
+fn monitor_of(hwnd: HWND) -> Option<Monitor> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow};
+    // SAFETY: the query fills a correctly sized structure of ours for the
+    // monitor of a window handle (one that is gone gives the nearest).
     unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFOEXW::default();
@@ -13397,10 +13428,25 @@ fn monitor_sizes(hwnd: HWND) -> Option<((u32, u32), (u32, u32))> {
             return None;
         }
         let r = info.monitorInfo.rcMonitor;
-        let (width, height) = (r.right - r.left, r.bottom - r.top);
-        let seen = (width > 0 && height > 0).then_some((width as u32, height as u32))?;
+        Some(Monitor { handle: monitor.0 as isize, area: [r.left, r.top, r.right, r.bottom], device: info.szDevice })
+    }
+}
+
+/// `monitor`'s size as this process sees it (scaled by Windows' display
+/// scale, the process not being DPI aware), and its mode in pixels
+/// (`EnumDisplaySettingsW`; the first where there is none).
+fn monitor_sizes(monitor: &Monitor) -> Option<((u32, u32), (u32, u32))> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let [left, top, right, bottom] = monitor.area;
+    let (width, height) = (right - left, bottom - top);
+    let seen = (width > 0 && height > 0).then_some((width as u32, height as u32))?;
+    // The device name as Windows gave it, cut at its end even if it filled the array.
+    let mut device = [0u16; 33];
+    device[..32].copy_from_slice(&monitor.device);
+    // SAFETY: a correctly sized structure of ours; a NUL-terminated name.
+    unsafe {
         let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
-        let named = windows::core::PCWSTR(info.szDevice.as_ptr());
+        let named = windows::core::PCWSTR(device.as_ptr());
         let pixels = (EnumDisplaySettingsW(named, ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
             && mode.dmPelsWidth > 0
             && mode.dmPelsHeight > 0)
