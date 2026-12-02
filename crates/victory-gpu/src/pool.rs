@@ -90,6 +90,7 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+static HOST_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
@@ -97,7 +98,9 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let host_limit = if crate::residency::critical_commit() { 0 } else if pressure { 1 } else { limit };
     SPARES.store(limit, Ordering::Relaxed);
+    HOST_SPARES.store(host_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
@@ -105,24 +108,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
-        pool.reclaim(tick, staging_limit, true);
+        pool.reclaim(tick, host_limit, true);
     }
     if let Ok(mut pool) = PC_TEXTURES.try_lock() {
-        let pc_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
-        pool.reclaim(tick, pc_limit, true);
+        pool.reclaim(tick, host_limit, true);
     }
 }
 
@@ -296,6 +285,7 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    idle_limit: &'static AtomicUsize,
     block_size: u64,
     retry_growth_at: u64,
 }
@@ -303,7 +293,11 @@ struct Pool<B> {
 impl<B: Clone> Pool<B> {
     /// `block_size` 0: [`texture_block`].
     const fn new(most: usize, block_size: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, block_size, retry_growth_at: 0 }
+        Self::with_spares(most, block_size, &SPARES)
+    }
+
+    const fn with_spares(most: usize, block_size: u64, idle_limit: &'static AtomicUsize) -> Pool<B> {
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, idle_limit, block_size, retry_growth_at: 0 }
     }
 
     fn size(&self) -> u64 {
@@ -479,7 +473,7 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        self.reclaim(now, self.idle_limit.load(Ordering::Relaxed), false);
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
@@ -526,8 +520,8 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, 0));
-static PC_TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT, PC_BLOCK));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, BLOCK));
+static PC_TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_spares(STAGING_KEPT, PC_BLOCK, &HOST_SPARES));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_spares(STAGING_KEPT, BLOCK, &HOST_SPARES));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1161,6 +1155,30 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn host_pressure_limit_survives_the_next_ordinary_allocation_tick() {
+        static LIMIT: AtomicUsize = AtomicUsize::new(SPARE);
+        let mut pool = Pool::with_spares(STAGING_KEPT, BLOCK, &LIMIT);
+        let (first, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        let (second, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(2)).unwrap();
+        LIMIT.store(0, Ordering::Relaxed);
+        pool.reclaim(0, 0, true);
+        pool.give(first, 0);
+        pool.give(second, 0);
+        pool.rested(REST - 1);
+        assert_eq!(pool.blocks(), 1, "resting pieces must stay");
+        pool.rested(REST);
+        assert_eq!(pool.blocks(), 0, "normal allocations must not undo the host pressure limit");
+        LIMIT.store(SPARE, Ordering::Relaxed);
+        pool.add(3, 0);
+        pool.add(4, 0);
+        pool.rested(REST);
+        assert_eq!(pool.blocks(), 2, "release pressure without keeping an emergency cap");
+        LIMIT.store(1, Ordering::Relaxed);
+        pool.rested(REST);
+        assert_eq!(pool.blocks(), 1, "honor a pressure sweep missed by try_lock");
     }
 
     #[test]
