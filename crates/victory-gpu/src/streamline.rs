@@ -711,6 +711,62 @@ fn line_asked() -> bool {
     on("VICTORY_THIN") || on("VICTORY_ASYNC_SUBMIT")
 }
 
+/// Every Nth consecutive identical upscaler/Streamline warning is logged with
+/// the number of suppressed repeats (~10 s at 30 fps), avoiding 100+ MB logs
+/// during sustained VRAM pressure while keeping first occurrences and reason
+/// changes immediate.
+const REPEAT_WARN_EVERY: u64 = 300;
+
+struct RepeatGate {
+    last: String,
+    run: u64,
+    skipped: u64,
+}
+
+impl RepeatGate {
+    const fn new() -> Self {
+        Self { last: String::new(), run: 0, skipped: 0 }
+    }
+
+    /// Returns `Some(skipped)` when the warning should be emitted (`0` on the
+    /// first occurrence or when `key` changes, or the count of suppressed
+    /// identical warnings since the last emission), and `None` when suppressed.
+    fn note(&mut self, key: &str) -> Option<u64> {
+        if self.run == 0 || self.last != key {
+            self.last.clear();
+            self.last.push_str(key);
+            self.run = 1;
+            self.skipped = 0;
+            return Some(0);
+        }
+        self.run += 1;
+        if (self.run - 1).is_multiple_of(REPEAT_WARN_EVERY) {
+            Some(std::mem::take(&mut self.skipped))
+        } else {
+            self.skipped += 1;
+            None
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.run != 0 {
+            self.last.clear();
+            self.run = 0;
+            self.skipped = 0;
+        }
+    }
+}
+
+/// Strips Streamline's per-call `[time][streamline][warn][tid:...][...]file[fn]`
+/// prefix so consecutive identical warnings share a deduplication key.
+fn streamline_warn_key(text: &str) -> &str {
+    text.rsplit_once(']').map_or(text, |(_, tail)| tail.trim_start())
+}
+
+static SL_WARN_LOG: Mutex<RepeatGate> = Mutex::new(RepeatGate::new());
+static DLSS_FAIL_LOG: Mutex<RepeatGate> = Mutex::new(RepeatGate::new());
+static FSR_FAIL_LOG: Mutex<RepeatGate> = Mutex::new(RepeatGate::new());
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -722,7 +778,14 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let noise = text.contains("since it is was not requested by the host");
     match kind {
         abi::LOG_ERROR => tracing::error!(target: "streamline", "{text}"),
-        abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", "{text}"),
+        abi::LOG_WARN if !noise => {
+            let key = streamline_warn_key(text);
+            match SL_WARN_LOG.lock().unwrap_or_else(|e| e.into_inner()).note(key) {
+                Some(0) => tracing::warn!(target: "streamline", "{text}"),
+                Some(skipped) => tracing::warn!(target: "streamline", skipped, "{text}"),
+                None => tracing::debug!(target: "streamline", "{text}"),
+            }
+        }
         _ => tracing::debug!(target: "streamline", "{text}"),
     }
 }
@@ -1263,7 +1326,15 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let camera = up.camera;
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
-        tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
+        match DLSS_FAIL_LOG.lock().unwrap_or_else(|e| e.into_inner()).note(why) {
+            Some(0) => tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)"),
+            Some(skipped) => tracing::warn!(
+                id,
+                skipped,
+                "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)"
+            ),
+            None => {}
+        }
         false
     };
     // The inputs as a compute shader's would be (aliased views, uploads of
@@ -1296,6 +1367,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         Err(why) => return fail(&why),
     };
     crate::external::output_written(up.resources[OUTPUT].0);
+    DLSS_FAIL_LOG.lock().unwrap_or_else(|e| e.into_inner()).reset();
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
     if all == 1 || recorded.changed {
@@ -1330,7 +1402,15 @@ fn fsr_evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let camera = up.camera;
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
-        tracing::warn!(id, "FSR upscaling: the upscaling was not recorded: {why} (the output keeps what it had)");
+        match FSR_FAIL_LOG.lock().unwrap_or_else(|e| e.into_inner()).note(why) {
+            Some(0) => tracing::warn!(id, "FSR upscaling: the upscaling was not recorded: {why} (the output keeps what it had)"),
+            Some(skipped) => tracing::warn!(
+                id,
+                skipped,
+                "FSR upscaling: the upscaling was not recorded: {why} (the output keeps what it had)"
+            ),
+            None => {}
+        }
         false
     };
     let used = |i: usize| !up.resources[i].0.is_null() && (i != EXPOSURE || camera.flags & plan::FFX_AUTO_EXPOSURE == 0);
@@ -1371,6 +1451,7 @@ fn fsr_evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         return fail(&why);
     }
     crate::external::output_written(up.resources[OUTPUT].0);
+    FSR_FAIL_LOG.lock().unwrap_or_else(|e| e.into_inner()).reset();
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
     if all == 1 {
@@ -2469,5 +2550,41 @@ pub(crate) fn line(frames: f64) {
                 "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod fail_log_tests {
+    use super::{REPEAT_WARN_EVERY, RepeatGate, streamline_warn_key};
+
+    #[test]
+    fn repeat_gate_logs_first_suppresses_repeats_and_reports_skipped() {
+        let mut gate = RepeatGate::new();
+        assert_eq!(gate.note("out of VRAM"), Some(0));
+        for _ in 1..REPEAT_WARN_EVERY {
+            assert_eq!(gate.note("out of VRAM"), None);
+        }
+        assert_eq!(gate.note("out of VRAM"), Some(REPEAT_WARN_EVERY - 1));
+        assert_eq!(gate.note("out of VRAM"), None);
+    }
+
+    #[test]
+    fn repeat_gate_logs_immediately_on_reason_change_and_after_reset() {
+        let mut gate = RepeatGate::new();
+        assert_eq!(gate.note("out of VRAM"), Some(0));
+        assert_eq!(gate.note("out of VRAM"), None);
+        assert_eq!(gate.note("a texture has no host copy"), Some(0));
+        assert_eq!(gate.note("a texture has no host copy"), None);
+        gate.reset();
+        assert_eq!(gate.note("a texture has no host copy"), Some(0));
+    }
+
+    #[test]
+    fn streamline_warn_key_strips_timestamp_and_tid_prefix() {
+        let a = "[11-45-36][streamline][warn][tid:17980][2087s:496ms:178us]commonInterface.cpp:581[slEvaluateFeatureInternal] Exceeded VRAM budget";
+        let b = "[11-45-37][streamline][warn][tid:13744][2087s:545ms:147us]commonInterface.cpp:581[slEvaluateFeatureInternal] Exceeded VRAM budget";
+        assert_eq!(streamline_warn_key(a), "Exceeded VRAM budget");
+        assert_eq!(streamline_warn_key(a), streamline_warn_key(b));
+        assert_eq!(streamline_warn_key("plain message"), "plain message");
     }
 }
