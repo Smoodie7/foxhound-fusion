@@ -1308,7 +1308,7 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
             continue;
         }
         let busy: Vec<(usize, usize)> =
-            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+            crate::write_ranges::touching(&shadow.pending.lock().unwrap_or_else(|e| e.into_inner()), from, to).collect();
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
@@ -4906,10 +4906,13 @@ pub(crate) fn let_go_idle() {
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle_ms = card_window_idle_ms().map_or(idle_ms, |ms| idle_ms.min(ms));
         let now = crate::host::now_ms();
-        let mut book = WINDOW_BOOK.lock().unwrap_or_else(|e| e.into_inner());
-        let book = book.get_or_insert_default();
-        book.gone.retain(|_, at| now.saturating_sub(*at) < BACK_MS);
-        book.keep.retain(|_, (_, back)| now.saturating_sub(*back) < FORGET_MS);
+        // (Not taken with the back-off off: nothing reads or writes it then.)
+        let mut book = window_backoff().then(|| WINDOW_BOOK.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut book = book.as_mut().map(|b| b.get_or_insert_default());
+        if let Some(book) = book.as_deref_mut() {
+            book.gone.retain(|_, at| now.saturating_sub(*at) < BACK_MS);
+            book.keep.retain(|_, (_, back)| now.saturating_sub(*back) < FORGET_MS);
+        }
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -4921,7 +4924,7 @@ pub(crate) fn let_go_idle() {
                     return false;
                 }
                 // Came back soon after a let-go before: kept longer ([`WindowBook`]).
-                let floor = window_floor(book, (s.start, s.len));
+                let floor = book.as_deref().map_or(0, |book| window_floor(book, (s.start, s.len)));
                 if floor > idle_ms && !crate::host::long_ago(used, floor, IDLE_FRAMES) {
                     WINDOW_BACK[1].fetch_add(1, Ordering::Relaxed);
                     return false;
@@ -4931,10 +4934,8 @@ pub(crate) fn let_go_idle() {
             .map(|(key, _)| *key)
             .collect();
         let gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
-        if window_backoff() {
-            for shadow in &gone {
-                book.gone.insert((shadow.start, shadow.len), now);
-            }
+        if let Some(book) = book {
+            book.gone.extend(gone.iter().map(|shadow| ((shadow.start, shadow.len), now)));
         }
         gone
     };
@@ -5690,7 +5691,7 @@ impl Shadow {
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
         self.has_pending.load(Ordering::Acquire)
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+            && crate::write_ranges::touching(&self.pending.lock().unwrap_or_else(|e| e.into_inner()), from, to).next().is_some()
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -5710,14 +5711,10 @@ impl Shadow {
         if from >= to {
             return false;
         }
-        let busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|&&(a, e)| a < to && e > from)
-            .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect();
+        let busy: Vec<(usize, usize)> =
+            crate::write_ranges::touching(&self.pending.lock().unwrap_or_else(|e| e.into_inner()), from, to)
+                .map(|(a, e)| (a.max(from), e.min(to)))
+                .collect();
         if busy.is_empty() {
             return false;
         }
@@ -5754,14 +5751,10 @@ impl Shadow {
         if from >= to {
             return false;
         }
-        let busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|&&(a, e)| a < to && e > from)
-            .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect();
+        let busy: Vec<(usize, usize)> =
+            crate::write_ranges::touching(&self.pending.lock().unwrap_or_else(|e| e.into_inner()), from, to)
+                .map(|(a, e)| (a.max(from), e.min(to)))
+                .collect();
         if busy.is_empty() {
             return false;
         }
@@ -6032,14 +6025,8 @@ impl Shadow {
             return 0;
         }
         if self.has_pending.load(Ordering::Acquire) {
-            let mut busy: Vec<(usize, usize)> = self
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .copied()
-                .filter(|&(a, e)| a < to && e > from)
-                .collect();
+            let mut busy: Vec<(usize, usize)> =
+                crate::write_ranges::touching(&self.pending.lock().unwrap_or_else(|e| e.into_inner()), from, to).collect();
             if !busy.is_empty() {
                 // Around ranges shaders are writing: the gaps, each as below
                 // (in the world most submissions have such ranges; copying the
@@ -6092,7 +6079,7 @@ impl Shadow {
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
         if self.has_pending.load(Ordering::Acquire)
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+            && crate::write_ranges::touching(&self.pending.lock().unwrap_or_else(|e| e.into_inner()), from, to).next().is_some()
         {
             return false;
         }

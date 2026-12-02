@@ -15,6 +15,13 @@ pub(crate) fn uncovered(from: usize, to: usize, ranges: impl IntoIterator<Item =
     out
 }
 
+/// The declarations of `pending` (sorted, as `Shadow::pending` is kept) that overlap
+/// `[from, to)`: those that start before `to` are a prefix, found by halves, and of them those
+/// that end after `from`. The same as filtering the whole list, without walking past `to`.
+pub(crate) fn touching(pending: &[(usize, usize)], from: usize, to: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    pending[..pending.partition_point(|&(a, _)| a < to)].iter().copied().filter(move |&(_, b)| b > from)
+}
+
 /// Retire exact declarations, not their union: overlapping flights remain live.
 /// Pending is sorted; callers may supply completion ranges in any order.
 pub(crate) fn retire(pending: &mut Vec<(usize, usize)>, completed: &[(usize, usize)]) {
@@ -84,6 +91,21 @@ mod tests {
         assert_eq!(pending, [(0,20),(5,15)]);
         retire(&mut pending, &[]);
         assert_eq!(pending.len(),2);
+    }
+
+    #[test]
+    fn touching_matches_a_whole_filter() {
+        let mut seed = 7u64;
+        for _ in 0..500 {
+            let mut next = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); (seed >> 33) as usize % 256 };
+            let mut pending: Vec<_> = (0..48).map(|_| { let (a, b) = (next(), next()); (a.min(b), a.max(b) + 1) }).collect();
+            pending.sort_unstable();
+            let (a, b) = (next(), next());
+            let (from, to) = (a.min(b), a.max(b) + 1);
+            let whole: Vec<_> = pending.iter().copied().filter(|&(x, y)| x < to && y > from).collect();
+            assert_eq!(touching(&pending, from, to).collect::<Vec<_>>(), whole);
+        }
+        assert_eq!(touching(&[], 0, 10).count(), 0);
     }
 
     #[test]
