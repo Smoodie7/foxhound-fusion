@@ -942,6 +942,45 @@ fn lowered_with_wave(
     (lowered.wave_size, shader)
 }
 
+#[test]
+fn split_wave_dpp_row_masks_select_guest_rows_and_preserve_bank_masks() {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1};
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).ok().filter(|host| {
+        let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: OPTIONS1 writes the matching structure for the supplied byte count.
+        unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,
+            (&raw mut caps).cast(), std::mem::size_of_val(&caps) as u32).expect("wave capabilities") };
+        caps.WaveOps.as_bool() && caps.WaveLaneCountMin <= 32 && caps.WaveLaneCountMax >= 32
+    });
+    if host.is_none() { eprintln!("no WaveSize(32) device; checking lowering only"); }
+    for (rows, banks) in [(0xcu32, 0xfu32), (3, 0xf), (5, 5), (0xf, 0xf)] {
+        let native = native_of(&[
+            0x3402_0082, // v1 = local x * 4
+            0x7e04_0280, // v2 = 0
+            0x7e04_02fa, (rows << 28) | (banks << 24) | (1 << 19) | (0x140 << 8),
+            // v_mov_b32_dpp v2, v0 row_mirror: reverse within each 16-lane row
+            0xe070_1000, 0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        ], true, 128);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("build DPP program");
+        let (wave, shader) = lowered_with_wave(&native, &p, &HashSet::new());
+        assert_eq!(wave, Some(32));
+        let Some(host) = &host else { continue };
+        let (root, pso) = host.compute_pipeline(&shader).expect("WaveSize(32) DPP pipeline");
+        let result = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]))],
+            views: &[View::RawUav(128)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        }).expect("dispatch DPP program");
+        for x in 0..128u32 {
+            let enabled = (rows >> ((x / 16) % 4)) & (banks >> ((x / 4) % 4)) & 1 != 0;
+            assert_eq!(result[0][x as usize], if enabled { x ^ 15 } else { 0 },
+                "thread {x}, row mask {rows:#x}, bank mask {banks:#x}");
+        }
+    }
+}
+
 /// Lane t goes round a per-lane loop (t >> 4) + 1 times: it writes its sum
 /// to LDS and adds that of lane t ^ 63 (in the other host wave of its
 /// console wave) with no barrier between. Then it adds lane 63's sum.
