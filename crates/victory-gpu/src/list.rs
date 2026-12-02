@@ -1414,6 +1414,13 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+#[cfg(windows)]
+fn resolve_extent(width: u64, height: u32, levels: u16, subresource: u32) -> (u64, u32) {
+    // Mip varies fastest in a D3D12 subresource index, before array slice and plane.
+    let mip = subresource % u32::from(levels.max(1));
+    (width.checked_shr(mip).unwrap_or(0).max(1), height.checked_shr(mip).unwrap_or(0).max(1))
+}
+
 extern "system" fn resolve(
     this: This,
     dst: This,
@@ -1454,7 +1461,9 @@ extern "system" fn resolve(
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
+            let dst_size = resolve_extent(a.Width, a.Height, a.MipLevels, dst_sub);
+            let src_size = resolve_extent(b.Width, b.Height, b.MipLevels, src_sub);
+            if dst_size == src_size {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
@@ -1462,8 +1471,8 @@ extern "system" fn resolve(
                 let rect = RECT {
                     left: 0,
                     top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
+                    right: dst_size.0.min(src_size.0) as i32,
+                    bottom: dst_size.1.min(src_size.1) as i32,
                 };
                 list1.ResolveSubresourceRegion(
                     to,
@@ -2615,6 +2624,19 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_extents_use_the_selected_mip_of_each_resource() {
+        // Same base size, but the destination is array slice 5, mip 2.
+        let src = resolve_extent(19, 7, 1, 0);
+        let dst = resolve_extent(19, 7, 5, 5 * 5 + 2);
+        assert_eq!((src, dst), ((19, 7), (4, 1)));
+        // A different base size can still describe a matching subresource.
+        assert_eq!(dst, resolve_extent(4, 1, 1, 3));
+        assert_eq!(resolve_extent(19, 7, 5, 5 * 6), src);
+        assert_eq!(resolve_extent(19, 7, 5, 4), (1, 1));
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
