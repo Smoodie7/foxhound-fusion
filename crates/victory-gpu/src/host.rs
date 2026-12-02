@@ -7714,13 +7714,20 @@ impl Host {
             // card, made since, is walked now, if the other lists' steps are as many as then
             // (steps are only ever added). After pull request 291.
             let others: usize = runs.iter().skip(usize::from(own.is_some())).map(|l| l.deferred().copies.len()).sum();
-            if crate::watch::copy_walk_once() && asked_first.is_some() && batch.spans_steps == others {
+            let guarded_from = if crate::watch::copy_walk_once() && asked_first.is_some() && batch.spans_steps == others {
+                let before = batch.guarded.len();
                 if let Some(own) = &own {
                     batch.copy_spans_first(own.list());
                 }
+                if crate::watch::guard_first() && !waited_for_flights && !settled_for_sweep {
+                    before
+                } else {
+                    0
+                }
             } else {
                 batch.copy_spans(runs);
-            }
+                0
+            };
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -7747,7 +7754,9 @@ impl Host {
             // The view memory its lists refresh, guarded in one go (`crate::watch::guard_ahead`):
             // the refreshes then find it published.
             if crate::watch::copy_walk_once() {
-                crate::watch::guard_ahead(&batch.guarded);
+                if guarded_from < batch.guarded.len() {
+                    crate::watch::guard_ahead(&batch.guarded[guarded_from..]);
+                }
             } else {
                 crate::watch::guard_ahead(&guarded_refreshes(runs));
             }
