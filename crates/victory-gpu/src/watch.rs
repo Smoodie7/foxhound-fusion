@@ -6394,6 +6394,27 @@ mod tests {
         drop_views(section, &[one, two], BLOCK);
     }
 
+    /// A block that an unlocked fault begins opening while `protect_here` is
+    /// guarding it is restored to read-write and left out of `g.protected` and
+    /// `PROTECTED`, so `settle` cannot leave it read-only with `PROTECTED` clear.
+    #[test]
+    fn protect_here_restores_block_when_opening_races() {
+        let _one = crate::watch::test_books::one_at_a_time();
+        let (section, one, two) = two_views(BLOCK);
+        let b = one / BLOCK;
+        assert!(!OPENING.swap_on(b));
+        {
+            let mut g = guards();
+            protect_here(&mut g, b, b + 1);
+            assert!(!g.protected.contains(b));
+            assert!(!g.clean.contains(b));
+        }
+        assert!(writable(one));
+        assert!(!PROTECTED.any(b, b + 1));
+        OPENING.clear(b);
+        drop_views(section, &[one, two], BLOCK);
+    }
+
     /// Threads write the same guarded blocks at once, through both views of
     /// their pages, most with faults that take no lock: one opens a block, the
     /// others go on behind it, and the asking at each view after the writes
