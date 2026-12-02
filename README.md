@@ -32,6 +32,7 @@ a truer picture, a few memory and CPU-time changes, and the foxhound pull reques
 | #383, #397, #398 (AVD-appezhax) | The parts not in foxhound yet: Streamline's over-budget warning as a done call (above) |
 | #323 (Kajcsi) | The texture sweep's look cut short after 3 ms (`VICTORY_TEXTURE_SWEEP_MS`; 0: no limit), going on from there at the next look |
 | #389 (johnbernathal8) | The light and reflection stand-ins read the reflection miss program's receiver depth as the linear depth it is, and the diffuse resolve's depth through its own camera's projection |
+| #477 (Pipodi) | Indirect dispatches of more than 65,535 groups run whole on NVIDIA cards too, as on AMD: no junk blocks or blue band along the bottom of a 2560x1440 scene (native 1440p, DLAA, FSR at full scale). `VICTORY_INDIRECT_WIDE=0`: as before |
 
 Already in foxhound 0.8.3, so taken from there and not carried over again: #404, #291 (parts 2 and 3; part 1 left
 out by foxhound on purpose), #296, #287, #276 (leixner), the preludes recorded on a thread of their own
