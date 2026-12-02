@@ -3126,7 +3126,7 @@ mod tests {
             ],
             io: crate::native::StageIo::Cs(crate::native::ComputeIo {
                 rsrc2: 5 << 1,
-                threads: [7, 1, 1],
+                threads: [16, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -3169,6 +3169,10 @@ mod tests {
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
                 7.0f32, 3.0, -1.0, 1e-40, 1.0, 1e35, 1e-35, 1e-36, 0.0, 0.0, -1.0, 0.0, -1e35, 1e35,
+                f32::from_bits(1), f32::from_bits(1), f32::from_bits(1), f32::from_bits(2),
+                f32::from_bits(0x007fffff), f32::from_bits(0x807fffff),
+                f32::from_bits(0x80000002), f32::from_bits(1), -0.0, 1.0, 1.0, -0.0,
+                1.0, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, -2.0,
             ]
             .into_iter()
             .map(f32::to_bits)
@@ -3214,6 +3218,21 @@ mod tests {
                 got[6],
                 out[0][6]
             );
+            if let Ok(required) = std::env::var("FOXHOUND_TEST_ADAPTER") {
+                use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+                // Query the actual device, not the adapter selection preference.
+                let name = unsafe {
+                    let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+                    let a: IDXGIAdapter1 = f.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+                    String::from_utf16_lossy(&a.GetDesc1().unwrap().Description)
+                };
+                assert!(name.contains(&required));
+                eprintln!("division witness: {}, 16 lanes", name.trim_end_matches('\0'));
+            }
+            assert_eq!(&out[0][7..13], &[0x3f800000, 0x3f000000, 0xbf800000, 0xc0000000, 0x80000000, 0xff800000]);
+            assert_eq!(&out[0][13..16], &[0x80000000, 0xffc00000, 0x7f800000]);
+        } else if std::env::var_os("FOXHOUND_TEST_ADAPTER").is_some() {
+            panic!("division test did not execute on the required adapter");
         }
     }
 }

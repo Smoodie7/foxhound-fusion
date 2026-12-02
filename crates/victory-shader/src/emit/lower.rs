@@ -10090,6 +10090,22 @@ impl<'a> Lower<'a> {
                 let k_up = self.s.m.f32(0x5F80_0000);
                 let k_dn = self.s.m.f32(0x1F80_0000);
                 let a_up = self.s.m.bin(c, Bin::Mul, a, k_up);
+                // FP32 input can flush before the multiply. For a subnormal,
+                // abs(a) * 2^64 is its integer significand times 2^-85.
+                let abs = self.s.m.bin(c, Bin::And, ai, kabs);
+                let min_normal = self.s.m.i32(0x0080_0000);
+                let tiny = self.s.m.cmp(c, pred::IULT, abs, min_normal);
+                let frac_mask = self.s.m.i32(0x007f_ffff);
+                let frac = self.s.m.bin(c, Bin::And, abs, frac_mask);
+                let sig = self.s.m.cast(c, Cast::UiToFp, frac, self.s.t.f32);
+                let unit = self.s.m.f32(0x1500_0000);
+                let mag = self.s.m.bin(c, Bin::Mul, sig, unit);
+                let mag = self.as_int(mag);
+                let sign_mask = self.s.m.i32(0x8000_0000);
+                let sign = self.s.m.bin(c, Bin::And, ai, sign_mask);
+                let bits = self.s.m.bin(c, Bin::Or, mag, sign);
+                let exact = self.as_float(bits);
+                let a_up = self.s.m.select(c, tiny, exact, a_up);
                 let a_dn = self.s.m.bin(c, Bin::Mul, a, k_dn);
                 let r = self.s.m.select(c, dn, a_dn, a);
                 let r = self.s.m.select(c, up, a_up, r);
@@ -10157,16 +10173,16 @@ impl<'a> Lower<'a> {
                 let both_inf = self.s.m.bin(c, Bin::And, n_inf, d_inf);
                 let both_zero = self.s.m.bin(c, Bin::And, n_zero, d_zero);
                 let invalid = self.s.m.bin(c, Bin::Or, both_inf, both_zero);
-                let make_inf = {
-                    let t = self.s.m.bin(c, Bin::Or, n_inf, d_zero);
-                    self.s.m.bin(c, Bin::Or, t, q_nan)
-                };
+                // The original operands determine zero/infinity before the
+                // provisional quotient's NaN fallback (VIctory-NVIDIA).
+                let make_inf = self.s.m.bin(c, Bin::Or, n_inf, d_zero);
                 let make_zero = self.s.m.bin(c, Bin::Or, d_inf, n_zero);
                 let signed_q = self.s.m.bin(c, Bin::Or, sign, q_abs);
                 let signed_inf = self.s.m.bin(c, Bin::Or, sign, kinf);
                 let n_qnan = self.s.m.bin(c, Bin::Or, ni, kqnan_bit);
                 let d_qnan = self.s.m.bin(c, Bin::Or, di, kqnan_bit);
-                let r = self.s.m.select(c, make_zero, sign, signed_q);
+                let r = self.s.m.select(c, q_nan, signed_inf, signed_q);
+                let r = self.s.m.select(c, make_zero, sign, r);
                 let r = self.s.m.select(c, make_inf, signed_inf, r);
                 let r = self.s.m.select(c, invalid, kneg_qnan, r);
                 let r = self.s.m.select(c, d_nan, d_qnan, r);
