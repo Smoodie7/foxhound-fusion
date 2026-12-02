@@ -306,12 +306,14 @@ impl<B: Clone> Pool<B> {
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
+    #[cfg(test)]
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
         self.take_ripe(len, align, now, Ripe::ALL, make)
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
     /// ahead too, when few are empty.
+    #[cfg(test)]
     fn take_ripe(
         &mut self,
         len: u64,
@@ -320,10 +322,10 @@ impl<B: Clone> Pool<B> {
         ripe: Ripe,
         make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
-        self.take_with(len, align, now, ripe, pack(), true, make)
+        self.take_with(len, align, now, ripe, pack(), || true, make)
     }
 
-    /// [`take_ripe`] with explicit packing (`pack_fullest`: choose the ripe
+    /// Take with explicit packing (`pack_fullest`: choose the ripe
     /// block with the fewest free bytes so emptier blocks can drain) and
     /// growth control (`allow_grow`: `false` never calls `make` and never
     /// triggers the 500 ms growth backoff).
@@ -335,7 +337,7 @@ impl<B: Clone> Pool<B> {
         now: u64,
         ripe: Ripe,
         pack_fullest: bool,
-        allow_grow: bool,
+        allow_grow: impl Fn() -> bool,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
@@ -348,7 +350,7 @@ impl<B: Clone> Pool<B> {
         let mut found = None;
         // By time of arrival: the newest block with a place, else a new one
         // (while the card has room: `allow_grow`), else as below.
-        let by_arrival = arrival() && allow_grow && self.block_size == 0;
+        let by_arrival = self.block_size == 0 && arrival() && allow_grow();
         if by_arrival {
             let newest = self
                 .blocks
@@ -412,7 +414,7 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
-                if !allow_grow {
+                if !allow_grow() {
                     return None;
                 }
                 let memory = self.grow(now, &mut make)?;
@@ -427,7 +429,7 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            if allow_grow {
+            if allow_grow() {
                 let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(block_size)).count();
                 if empty < ripe.ahead
                     && let Some(memory) = self.grow(now, &mut make)
@@ -606,14 +608,14 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let allow_grow = || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
         let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
-        }
+        !speculative || crate::residency::allow_staging_growth(false)
+    };
+    let (piece, memory, again) = lock(&STAGING).take_with(bytes, 512, now(), Ripe::ALL, pack(), allow_grow, || {
         let (buffer, data) = host.upload_buffer(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
@@ -1001,10 +1003,8 @@ unsafe fn texture_in_with(
     // block so emptier blocks can finish draining back to D3D12.
     let pack_fullest = pack() || !grow;
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(pool).take_with(info.SizeInBytes, info.Alignment.max(1), now(), ripe, pack_fullest, grow, || {
-        if pc && crate::residency::upload_refused() {
-            return None;
-        }
+    let (piece, heap, again) = lock(pool).take_with(info.SizeInBytes, info.Alignment.max(1), now(), ripe, pack_fullest,
+        || grow && !(pc && crate::residency::upload_refused()), || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: block_size,
             Properties: heap_props,
@@ -1289,13 +1289,36 @@ mod tests {
         // Hole-filling with pack_fullest=true must pick block 1 (32 MiB free),
         // not block 0 (48 MiB free), and must not set retry_growth_at.
         let ripe = Ripe { started: 1, finished: 1, ahead: 2 };
-        let (chosen, _, _) = pool.take_with(BLOCK / 4, 1, REST, ripe, true, false, || panic!("must not grow")).unwrap();
+        let (chosen, _, _) = pool.take_with(BLOCK / 4, 1, REST, ripe, true, || false, || panic!("must not grow")).unwrap();
         assert_eq!(chosen.block, 1);
         assert_eq!(pool.retry_growth_at, 0);
         // Even when no hole fits (block 0's largest hole is BLOCK/2, block 1's is BLOCK/4),
         // allow_grow=false must return None without setting retry_growth_at.
-        assert!(pool.take_with(BLOCK * 3 / 4, 1, REST, ripe, true, false, || panic!("must not grow")).is_none());
+        assert!(pool.take_with(BLOCK * 3 / 4, 1, REST, ripe, true, || false, || panic!("must not grow")).is_none());
         assert_eq!(pool.retry_growth_at, 0);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 and a fresh process with an empty staging pool"]
+    fn refusing_speculative_growth_does_not_back_off_required_staging() {
+        let host = crate::host::host().expect("D3D12 adapter");
+        assert_eq!(lock(&STAGING).blocks(), 0);
+        // Exercise the residency veto without exhausting the machine's memory.
+        crate::residency::allocation_error(&windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_OUTOFMEMORY,
+        ));
+        crate::texture::PICKING.set(Some(512));
+        let denied = staging(host, 512);
+        crate::texture::PICKING.set(None);
+        assert!(denied.is_none());
+        assert_eq!(lock(&STAGING).retry_growth_at, 0, "policy veto counted as a failed block allocation");
+        let (_first, a, offset_a, _) = staging(host, 512).expect("required upload must be allowed to grow");
+        crate::texture::PICKING.set(Some(512));
+        let reuse = staging(host, 512);
+        crate::texture::PICKING.set(None);
+        let (_second, b, offset_b, _) = reuse.expect("existing space remains usable");
+        assert_eq!(a.as_raw(), b.as_raw());
+        assert_ne!(offset_a, offset_b);
     }
 
     /// A pooled texture's piece comes back when its last reference goes, not
