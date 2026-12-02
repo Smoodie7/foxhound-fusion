@@ -22,6 +22,18 @@ card) and adds what the VIctory Fusion work found on VIctory-NVIDIA: frame gener
 | Texture filtering | A new launcher list: As the game, 8x or 16x anisotropic (Smoodie7's render/fidelity work, `VICTORY_ANISOTROPY`) |
 | The picture | sRGB planes read as plain, two planes composed in the scene's own format (no 8-bit banding), DLSS's near plane named as frame generation names it; `VICTORY_CHARACTER_WAIT=1` for skinned meshes that wait rather than vanish |
 
+### Open foxhound pull requests carried over (0.2.0)
+
+Eighteen pull requests still open on foxhound, each its own commit with its author. On an RTX 4070 Ti SUPER
+(Series X 1440p, DLSS Quality, frame generation 3x) a 32-minute run went from 18.0 to 20.4 rendered fps (median)
+and the submitting thread's preparing from 42.5 to 35.9 ms a frame.
+
+| Kind | Pull requests |
+| --- | --- |
+| CPU time | #404, #291 (leixner, card steps and write watch beside each other), #296, #287 (leixner, texture refreshes), #337 (leixner), #399 (Erwanlg0), #357 (zzzz-26), #397, #398, #383 (AVD-appezhax: 100 ms pipeline wait, the 14 fps Reflex lock, Streamline's over-budget warning) |
+| Memory | #276 (leixner, VRAM eviction by real use), #323 (Kajcsi, texture sweep cut after 3 ms) |
+| Picture | #358 (Flyander, HUD and menus at Series X 1440p), #378 (Excaliburcccc, heads in close-ups), #402 (AVD-appezhax, weather particles on NVIDIA), #368 (MarcyMarbles) and #389 (johnbernathal8) reflection depth, #336 (Z2VvZ2Vv) |
+
 Already in foxhound, so not carried over: the host texture sweep under host pressure (foxhound's sweep always
 follows the card's rule), and card buffer and window copies sized by the card. Not carried over yet: the in-game
 shader line (foxhound has no in-game text; its loading window says it before the game starts), and VIctory-NVIDIA's
