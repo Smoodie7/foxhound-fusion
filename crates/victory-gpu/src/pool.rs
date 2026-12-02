@@ -1391,8 +1391,8 @@ mod tests {
         let _anchor = unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }.unwrap();
         let before = texture_room();
         let tick = now();
-        let (piece, _, _) = lock(&TEXTURES).take_with(1 << 20, 65536, tick, Ripe::ALL, false, false,
-            || unreachable!("only existing holes")).unwrap();
+        let (piece, _, _) = lock(&TEXTURES).take(1 << 20, 65536, tick,
+            || unreachable!("the anchor block has room")).unwrap();
         // Reserved, but CreatePlacedResource has not returned a published texture yet.
         assert_eq!(texture_room(), before - piece.len);
         lock(&TEXTURES).give(piece, tick);
