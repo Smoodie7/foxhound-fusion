@@ -43,8 +43,11 @@ $settings = @{
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
-    # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
-    VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
+    # Shader writes into write-combined copies of 64 KB and up stay on the card (-5 ms a frame). From 1024 KB, a
+    # character's clothes flickered dark or bright in single frames (in 3-7 of ~65 pictures over 22 s, at 37 and at
+    # 45 fps) while a copy of 64 KB-1 MB went back to title memory; from 64 KB none did (2026-12-03). Smaller copies
+    # (results the title reads back) still go back.
+    VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '64'
     # The program's page-mapping copies kept without Windows views (no heavy scene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
     # Textures: pool with no blocks made ahead, no catch-up, levels not on demand (sharp); passes of 16 ms, the
