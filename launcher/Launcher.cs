@@ -669,6 +669,10 @@ namespace Foxhound
             // The light estimate as one bounce of the title's own light (no burned-white rooms or frosty floors;
             // Smoodie7's tests on an RTX 4070 Ti SUPER, 2026-11-27). AMBIENT_ONCE=0 in the extra switches: as before.
             "VICTORY_AMBIENT_ONCE=1",
+            // A small copy at its place in a list into bytes no flight in the air declares, or none wrote lately, is
+            // the title's own: what reads it on the CPU stops waiting for every flight (from ProjectLeonida/mandy:
+            // on a six-core Ryzen 5 7600X, 8 A/B phases, frame median 88.5 -> 73.9 ms).
+            "VICTORY_PLACED_TITLE=1",
         };
 
         // Switches that do not change a shader's translation: left out of the stamp that decides
@@ -676,7 +680,7 @@ namespace Foxhound
         // shadow rays are translated by it, and the shader cache keys on it. Nor is VICTORY_HW_RT: its ray
         // queries are to be translated in. So a change of the "Ray tracing" row goes through the shaders again.)
         public static readonly string[] NotOfShaders = {
-            "VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_DLSS_PRESET", "VICTORY_FRAMEGEN", "VICTORY_STREAMLINE_DIR", "VICTORY_FIDELITYFX_DIR", "VICTORY_VRAM_BUDGET_MB",
+            "VICTORY_PLACED_TITLE", "VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_DLSS_PRESET", "VICTORY_FRAMEGEN", "VICTORY_STREAMLINE_DIR", "VICTORY_FIDELITYFX_DIR", "VICTORY_VRAM_BUDGET_MB",
             "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
             "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_AMBIENT_FLOOR", "VICTORY_AMBIENT_SPECULAR_LAYERS", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
             "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_LEAVE_OUT_PROFILE", "VICTORY_MAP_ONCE", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR", "VICTORY_BCPACK_SAMPLES", "VICTORY_WATER_LEAVE_OUT", "VICTORY_TITLE_EXE", "VICTORY_BCPACK_TABLES",
