@@ -2136,6 +2136,11 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(pos) = self.same_pos(index, write) {
             let e = &mut self.entries[pos];
+            // As in Darner: a partial copy cannot vouch for the previous whole upload.
+            if e.flags & FLAG_CHECKED != 0 {
+                self.checked.remove(&index);
+                e.flags &= !FLAG_CHECKED;
+            }
             e.due = due;
             e.looks = 0;
             e.flags |= FLAG_MAPPED;
@@ -9227,15 +9232,19 @@ mod tests {
         assert!(q.was_uploaded(10));
         check_invariants(&q);
 
-        q.recheck(10, w10, 8, (0x1000, 4096), 0xabc, 1, 5);
+        q.recheck(10, w10, 8, (0x1000, 65536), 0xabc, 1, 5);
         assert_eq!(q.mapped(10), 0);
-        assert_eq!(q.checked(10), Some((0x1000, 4096, 0xabc, 1, 5)));
+        assert_eq!(q.checked(10), Some((0x1000, 65536, 0xabc, 1, 5)));
         check_invariants(&q);
 
-        // `partly` after `recheck` keeps `checked` untouched (exact parity).
-        q.partly(10, w10, 9, 8192);
-        assert_eq!(q.mapped(10), 8192);
-        assert_eq!(q.checked(10), Some((0x1000, 4096, 0xabc, 1, 5)));
+        // Only the matching partial upload supersedes the whole fingerprint.
+        q.partly(10, w10.wrapping_sub(1), 9, 4096);
+        assert!(q.checked(10).is_some());
+        q.partly(10, w10, 9, 4096);
+        assert_eq!(q.mapped(10), 4096);
+        assert_eq!(q.checked(10), None);
+        let (due, known) = q.due_and_census(9).0.ordered(32);
+        assert_eq!(known[due.iter().position(|&s| s == (10, w10)).unwrap()], None);
         check_invariants(&q);
 
         // In-place overwrite reuses slot position and clears both cold maps.
