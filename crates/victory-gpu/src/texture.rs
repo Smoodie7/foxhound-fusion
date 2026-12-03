@@ -889,6 +889,10 @@ pub(crate) fn forget(resource: usize) {
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
     }
+    drop(set);
+    if let Some(set) = WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        set.remove(&resource);
+    }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
@@ -1354,6 +1358,7 @@ fn record_upload(
         unsafe { list.list.ResourceBarrier(&[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
+    let guarded = guard_upload(list, resource);
     // The staging/plane upload buffer lives until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
@@ -1405,6 +1410,120 @@ fn record_upload(
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    if guarded {
+        // SAFETY: an open list; no predicate from here on (the title's lists set
+        // none: `SetPredication` has no handler, `crate::list::query_count`).
+        unsafe { list.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+    }
+}
+
+/// Textures a host copy or resolve wrote, by a list already submitted
+/// ([`host_write_listed`]).
+static WRITE_SUBMITTED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// Uploads from title memory found, at their list's submission, to come after
+/// a host write of the same texture submitted before them: [found, skipped].
+static UPLOADS_OVER_WRITES: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// A list records a host copy or resolve into `resource`: noted at its
+/// submission. ([`host_written`] is noted at recording: a list another thread
+/// recorded a moment before may hold an upload of the texture and still be
+/// submitted after this one.)
+pub(crate) fn host_write_listed(list: &HostList, resource: This) {
+    if !upload_guard() {
+        return;
+    }
+    let r = resource as usize;
+    list.defer_host(move || {
+        WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(r);
+    });
+}
+
+fn write_submitted(resource: usize) -> bool {
+    WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
+}
+
+/// An upload of `resource` from title memory was found to come after a host
+/// write of it, and left out.
+fn over_write(resource: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = UPLOADS_OVER_WRITES[0].fetch_add(1, Relaxed) + 1;
+    UPLOADS_OVER_WRITES[1].fetch_add(1, Relaxed);
+    if n <= 20 || n.is_multiple_of(500) {
+        tracing::info!(
+            resource = format_args!("{resource:#x}"),
+            found = n,
+            frame = crate::frame::current(),
+            "an upload of a texture from title memory, submitted after another list wrote it on the host GPU, is left out (VICTORY_UPLOAD_GUARD)"
+        );
+    }
+}
+
+/// Whether uploads from title memory that would run after a host write of the
+/// same texture are left out (`VICTORY_UPLOAD_GUARD=0`: not). The title records
+/// its lists on several threads: the decoration bake's copy into a character's
+/// make-up texture in one list, an upload of that texture from title memory
+/// (noise: the console GPU writes it, not the title) in another, recorded a
+/// moment earlier and submitted later. The upload then lay over the bake for
+/// the whole scene, on one face in about a quarter of the launches. Ported
+/// from Darner (`DARNER_UPLOAD_GUARD`, on there: 15-37 found per run, no noisy
+/// face in 4 of 4 runs with it).
+fn upload_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_GUARD").is_none_or(|v| v != "0"))
+}
+
+/// The guard's predicates: an upload buffer of 64-bit values, used in turn.
+struct Predicates {
+    buffer: ID3D12Resource,
+    at: usize,
+}
+// SAFETY: the buffer is a COM object safe across threads; `at` is its
+// persistent mapping, written one 64-bit value per slot.
+unsafe impl Send for Predicates {}
+unsafe impl Sync for Predicates {}
+
+/// Slots of [`Predicates`] (2 MiB): far more than the uploads of the lists in
+/// flight at once, so a slot is used again only long after its list ran.
+const PREDICATE_SLOTS: u64 = 1 << 18;
+
+fn predicates() -> Option<&'static Predicates> {
+    static P: std::sync::OnceLock<Option<Predicates>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let (buffer, at) = host()?.upload_buffer(PREDICATE_SLOTS * 8)?;
+        Some(Predicates { buffer, at: at as usize })
+    })
+    .as_ref()
+}
+
+/// Opens the guard of one upload of `resource` recorded in `list`: a predicate
+/// set to run, turned to skip at the list's submission if a host write of the
+/// texture was submitted before. Whether the list is predicated now.
+fn guard_upload(list: &HostList, resource: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !upload_guard() {
+        return false;
+    }
+    let Some(p) = predicates() else { return false };
+    let r = resource as usize;
+    let slot = NEXT.fetch_add(1, Relaxed) % PREDICATE_SLOTS;
+    let value = p.at + slot as usize * 8;
+    // SAFETY: a slot of the mapped buffer; the GPU reads it only when the
+    // list runs, after its submission.
+    unsafe { (value as *mut u64).write_volatile(0) };
+    // SAFETY: an open direct list and a live upload buffer (GENERIC_READ holds
+    // PREDICATION).
+    unsafe { list.list.SetPredication(&p.buffer, slot * 8, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
+    list.defer_host(move || {
+        if write_submitted(r) {
+            // SAFETY: as above; the list is being submitted, not run yet.
+            unsafe { (value as *mut u64).write_volatile(1) };
+            over_write(r);
+        }
+    });
+    true
 }
 
 fn fill_plane(
