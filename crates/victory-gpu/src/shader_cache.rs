@@ -120,6 +120,8 @@ fn build() -> [u8; 32] {
             "VICTORY_LOOP_TRIPS",
             // Whether NaN and infinity are taken out of colour exports and typed image stores.
             "VICTORY_NAN_GUARD",
+            // Whether pixel float colour exports are held to the console's HDR range.
+            "VICTORY_HDR_CLAMP",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
             // The water's two switches pick the form too: a cache made with

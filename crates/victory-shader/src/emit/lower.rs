@@ -145,6 +145,16 @@ fn prune_signature(elements: &mut Vec<SigElement>, keep: &KeptOutputs) {
     });
 }
 
+/// The largest magnitude [`Lower::clamp_hdr`] lets a colour export keep.
+const HDR_MAX: f32 = 65024.0;
+
+/// Whether pixel float colour exports are held to the console's HDR range
+/// (`VICTORY_HDR_CLAMP=0`: off; on otherwise). Part of the translation.
+fn hdr_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_none_or(|v| v != "0"))
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
 }
@@ -4773,6 +4783,27 @@ impl<'a> Lower<'a> {
         let r = self.s.m.select(c, inf, big, bits);
         let r = self.s.m.select(c, nan, zero, r);
         self.as_float(r)
+    }
+
+    /// A float a pixel program exports to a colour target, held to `[-65024, 65024]`, the
+    /// range every HDR format of the console holds, with NaN made 0 (`VICTORY_HDR_CLAMP=0`:
+    /// written as it is). A value past 65504 becomes an infinity in the host's 16-bit float
+    /// targets, which the title's tonemap, bloom and the upscaler's history turn into black
+    /// blobs and glitter that stay for frames. The NaN test is done on the bits, so that a
+    /// host compiler under fast-math cannot fold it away. On by default in Darner and
+    /// ProjectLeonida/mandy (after aki-runtime 01f6f31).
+    fn clamp_hdr(&mut self, f: V) -> V {
+        if !hdr_clamp() {
+            return f;
+        }
+        let c = self.cur;
+        let min = self.s.m.f32((-HDR_MAX).to_bits());
+        let max = self.s.m.f32(HDR_MAX.to_bits());
+        let zero = self.s.m.f32(0);
+        let lo = self.binary(35, f, min); // FMax
+        let hi = self.binary(36, lo, max); // FMin
+        let nan = self.is_nan_f32(f);
+        self.s.m.select(c, nan, zero, hi)
     }
 
     /// A bit reversal (`code` 30) or a bit count (31) of the 32-bit `a`. On an AMD host one of a
@@ -14333,7 +14364,12 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
-            let x = if target { self.nan_guard(x, true) } else { x };
+            let x = if target {
+                let x = self.nan_guard(x, true);
+                self.clamp_hdr(x)
+            } else {
+                x
+            };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
