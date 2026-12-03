@@ -7618,6 +7618,11 @@ impl Copied<'_> {
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    match step {
+        16 => return changed_records_fixed::<16>(last, records, first, out),
+        32 => return changed_records_fixed::<32>(last, records, first, out),
+        _ => {}
+    }
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -7629,6 +7634,30 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
                 old.copy_from_slice(new);
                 out.push(first + (b * AT_A_TIME + n) as u32);
             }
+        }
+    }
+}
+
+fn changed_records_fixed<const N: usize>(last: &mut [u8], records: &[u8], first: u32, out: &mut Vec<u32>) {
+    const GROUP: usize = 16;
+    let count = last.len().min(records.len()) / N;
+    let (blocks, tail) = last[..count * N].as_chunks_mut::<N>().0.as_chunks_mut::<GROUP>();
+    let (new_blocks, new_tail) = records[..count * N].as_chunks::<N>().0.as_chunks::<GROUP>();
+    for (b, (old, new)) in blocks.iter_mut().zip(new_blocks).enumerate() {
+        if old != new {
+            copy_changed(old, new, first, b * GROUP, out);
+        }
+    }
+    if tail != new_tail {
+        copy_changed(tail, new_tail, first, blocks.len() * GROUP, out);
+    }
+}
+
+fn copy_changed<const N: usize>(old: &mut [[u8; N]], new: &[[u8; N]], first: u32, start: usize, out: &mut Vec<u32>) {
+    for (n, (old, new)) in old.iter_mut().zip(new).enumerate() {
+        if old != new {
+            *old = *new;
+            out.push(first + (start + n) as u32);
         }
     }
 }
