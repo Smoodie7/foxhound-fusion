@@ -285,6 +285,14 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Repacking ([`repack_on`]): no piece is cut from it any more, its textures are made again
+    /// elsewhere, and it goes back to the card as soon as it is empty.
+    draining: bool,
+    /// While draining: the bytes it held when it last held fewer, and when that was (ms).
+    drain_held: u64,
+    drain_at: u64,
+    /// Repacking gave up on it ([`REPACK_STALL_MS`]): it is never marked again.
+    stuck: bool,
 }
 
 struct Pool<B> {
@@ -370,7 +378,9 @@ impl<B: Clone> Pool<B> {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, b)| {
-                    b.as_ref().filter(|b| ripe.is(b) && !b.free.whole(block_size) && b.free.place(len, align).is_some()).map(|b| (b.since, i))
+                    b.as_ref()
+                        .filter(|b| !b.draining && ripe.is(b) && !b.free.whole(block_size) && b.free.place(len, align).is_some())
+                        .map(|b| (b.since, i))
                 })
                 .max();
             found = newest.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
@@ -378,7 +388,7 @@ impl<B: Clone> Pool<B> {
                 // An empty block kept, or a new one: from now on the newest,
                 // so that what comes next goes in beside it.
                 found = self.blocks.iter_mut().enumerate().find_map(|(i, b)| {
-                    let b = b.as_mut().filter(|b| ripe.is(b) && b.free.whole(block_size))?;
+                    let b = b.as_mut().filter(|b| !b.draining && ripe.is(b) && b.free.whole(block_size))?;
                     let start = b.free.take(len, align)?;
                     b.since = crate::host::now_ms();
                     Some((i, start))
@@ -401,12 +411,13 @@ impl<B: Clone> Pool<B> {
                 .blocks
                 .iter()
                 .enumerate()
-                .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.free.place(len, align).is_some()).map(|b| (b.free.1, i)))
+                .filter_map(|(i, b)| b.as_ref().filter(|b| !b.draining && ripe.is(b) && b.free.place(len, align).is_some()).map(|b| (b.free.1, i)))
                 .min();
             found = fullest.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         } else if found.is_none() {
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 if let Some(block) = block
+                    && !block.draining
                     && ripe.is(block)
                     && let Some(start) = block.free.take(len, align)
                 {
@@ -418,7 +429,7 @@ impl<B: Clone> Pool<B> {
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref().filter(|b| !b.draining)?.made, i))).collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
@@ -478,8 +489,66 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.size()), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block {
+            memory,
+            free: Ranges::new(self.size()),
+            used_to: 0,
+            made,
+            since: crate::host::now_ms(),
+            draining: false,
+            drain_held: 0,
+            drain_at: 0,
+            stuck: false,
+        });
         i
+    }
+
+    /// Repacking ([`repack_on`]): the blocks being drained, marking more while fewer than `most`
+    /// drain: the emptiest block holding less than half of itself, if the free space of the
+    /// other blocks (not counting draining ones) could hold what it holds and is at least
+    /// `min_free`. Empty blocks are not marked: they go back by the spare rule.
+    ///
+    /// A draining block that has held no fewer bytes for [`REPACK_STALL_MS`] up to `now` (ms) is
+    /// given up: it takes new pieces again and is never marked again. Some textures are not made
+    /// again elsewhere (`crate::resource::repack`), so a block holding one never empties; marked
+    /// for good, it would keep its free space from new textures and its place from other blocks.
+    fn mark_draining(&mut self, most: usize, min_free: u64, now: u64) -> Vec<usize> {
+        let size = self.size();
+        for b in self.blocks.iter_mut().flatten().filter(|b| b.draining) {
+            let held = size - b.free.1;
+            if held < b.drain_held {
+                (b.drain_held, b.drain_at) = (held, now);
+            } else if now.saturating_sub(b.drain_at) >= REPACK_STALL_MS {
+                b.draining = false;
+                b.stuck = true;
+                REPACK[4].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut out: Vec<usize> = self.blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().filter(|b| b.draining).map(|_| i)).collect();
+        while out.len() < most {
+            let free_live: u64 = self.blocks.iter().flatten().filter(|b| !b.draining).map(|b| b.free.1).sum();
+            let candidate = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref().filter(|b| !b.draining && !b.stuck && !b.free.whole(size))?;
+                    let held = size - b.free.1;
+                    (held < size / 2).then_some((held, b.free.1, i))
+                })
+                .min();
+            let Some((held, free, i)) = candidate else { break };
+            let elsewhere = free_live - free;
+            if free_live < min_free || elsewhere < held {
+                break;
+            }
+            if let Some(b) = self.blocks[i].as_mut() {
+                (b.draining, b.drain_held, b.drain_at) = (true, held, now);
+            }
+            REPACK[0].fetch_add(1, Ordering::Relaxed);
+            out.push(i);
+        }
+        out
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
@@ -511,6 +580,11 @@ impl<B: Clone> Pool<B> {
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 any |= block.free.whole(block_size);
+                // A drained block goes back at once, whatever the spare rule keeps.
+                if block.draining && block.free.whole(block_size) {
+                    self.blocks[piece.block] = None;
+                    REPACK[1].fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         // (Without a piece given back too, once there is less room.)
@@ -554,6 +628,65 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
+/// Repacking the card's texture blocks (`VICTORY_REPACK=1`; off
+/// unless set). A block goes back to the card only when no texture is left in it, and textures of
+/// every age end up in every block: 1-2 GB stood free inside the blocks of a 12 GB card in
+/// minutes, in holes of a few MB. The emptiest blocks under half full are marked draining
+/// ([`draining`]): nothing new is cut from them, their textures' host copies are made again
+/// elsewhere (`crate::resource::repack`), and each goes back once empty. Four runs walking out of
+/// the first cell (2026-12-03, a 12 GB RTX card): frame rate unchanged (45.2 and 44.6 fps without,
+/// 45.1 and 44.2 with), textures made in the PC's memory for want of room 1,000+ a run without and
+/// 1 with, 180-300 MB fewer holes; the card's memory in use stays at the texture queue's line.
+pub(crate) fn repack_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REPACK").is_some_and(|v| v == "1"))
+}
+
+/// Blocks draining at once (`VICTORY_REPACK_BLOCKS`, 2).
+fn repack_blocks() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_REPACK_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+}
+
+/// The free part of the blocks below which none is marked: 256 MiB.
+const REPACK_MIN_FREE: u64 = 256 << 20;
+
+/// How long a draining block may go without holding fewer bytes before repacking gives it up
+/// (ms): longer than a moved texture's old copy takes to come back ([`REST`] after its frames).
+const REPACK_STALL_MS: u64 = 15_000;
+
+/// Since the start: blocks marked draining, blocks given back once drained, host copies made
+/// again elsewhere and their bytes (`crate::resource::repack`), blocks given up.
+pub(crate) static REPACK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The card's texture blocks being drained ([`repack_on`]), marking more as [`Pool`] allows.
+pub(crate) fn draining() -> Vec<usize> {
+    if !repack_on() {
+        return Vec::new();
+    }
+    lock(&TEXTURES).mark_draining(repack_blocks(), REPACK_MIN_FREE, crate::host::now_ms())
+}
+
+/// The card block a texture cut from one lies in; `None` for one not pooled, or in a PC block.
+pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<usize> {
+    let mut object: *mut c_void = std::ptr::null_mut();
+    let mut size = std::mem::size_of::<*mut c_void>() as u32;
+    // SAFETY: the private data under `KEY` is the interface `give_back_with` set: the query
+    // writes its pointer, with a reference taken for the caller.
+    unsafe { texture.GetPrivateData(&KEY, &mut size, Some((&raw mut object).cast())) }.ok()?;
+    if object.is_null() {
+        return None;
+    }
+    // SAFETY: one of ours (`Reclaim`), alive while the reference just taken is; given back below.
+    let piece = unsafe {
+        let reclaim = &*object.cast::<Reclaim>();
+        let piece = (!reclaim.pc).then_some(reclaim.piece);
+        drop(IUnknown::from_raw(object));
+        piece
+    };
+    piece.map(|p| p.block)
+}
+
 /// Bytes of the texture blocks no texture holds and no piece lies resting
 /// in: the card's memory in use by us that new textures take first. Resting
 /// pieces are not counted: they are free only once each has rested ([`REST`]),
@@ -561,8 +694,9 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// while the holes they left could not be taken yet.
 pub(crate) fn texture_room() -> u64 {
     // A piece leaves the free ranges before its driver allocation is published
-    // in HELD. It returns to those ranges only after it has rested.
-    lock(&TEXTURES).blocks.iter().flatten().map(|block| block.free.1).sum()
+    // in HELD. It returns to those ranges only after it has rested. (The free
+    // part of draining blocks is no room: nothing is cut from them.)
+    lock(&TEXTURES).blocks.iter().flatten().filter(|block| !block.draining).map(|block| block.free.1).sum()
 }
 
 /// For the frame-rate line: the texture blocks in the card's memory and what
@@ -598,6 +732,22 @@ pub(crate) fn log() {
         u8::from(arrival()),
         ARRIVALS[2].load(Ordering::Relaxed),
     );
+    if repack_on() {
+        let draining: Vec<u64> = {
+            let pool = lock(&TEXTURES);
+            let size = pool.size();
+            pool.blocks.iter().flatten().filter(|b| b.draining).map(|b| (size - b.free.1) >> 20).collect()
+        };
+        tracing::info!(
+            "texture blocks repacked (VICTORY_REPACK), since the start: {} blocks marked draining, {} given back drained, {} given up (they stopped emptying), {} host copies made again elsewhere ({} MB); draining now, MB still held in each: {:?}",
+            REPACK[0].load(Ordering::Relaxed),
+            REPACK[1].load(Ordering::Relaxed),
+            REPACK[4].load(Ordering::Relaxed),
+            REPACK[2].load(Ordering::Relaxed),
+            REPACK[3].load(Ordering::Relaxed) >> 20,
+            draining
+        );
+    }
 }
 
 /// For the memory by holder (`crate::host::prof`): the bytes of the blocks
@@ -1346,6 +1496,79 @@ mod tests {
         assert_ne!(offset_a, offset_b);
     }
 
+    /// Repacking: the emptiest block under half full drains (when the others' free space
+    /// could take what it holds), nothing new is cut from it, and it goes back once empty.
+    #[test]
+    fn a_draining_block_takes_nothing_new_and_goes_back_once_empty() {
+        let mut pool: Pool<u32> = Pool::new(SPARE, BLOCK);
+        // Three full blocks of quarters, by first fit: 0, 1, 2.
+        let quarters: Vec<Piece> = (0..12).map(|_| pool.take(BLOCK / 4, 1, 0, || Some(7)).unwrap().0).collect();
+        assert_eq!(quarters.iter().map(|p| p.block).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]);
+        // Block 0 keeps a quarter, blocks 1 and 2 a half each.
+        for k in [1, 2, 3, 6, 7, 10, 11] {
+            pool.give(quarters[k], 0);
+        }
+        pool.reclaim(REST, SPARE, false);
+        // Too little free in all: nothing marked.
+        assert!(pool.mark_draining(2, 4 * BLOCK, 0).is_empty());
+        // The emptiest under half: block 0 (the others' free half each can take its quarter).
+        assert_eq!(pool.mark_draining(1, 0, 0), vec![0]);
+        // Marked again: the same one, no second.
+        assert_eq!(pool.mark_draining(1, 0, 0), vec![0]);
+        // Blocks 1 and 2 hold half: not marked even when more may drain.
+        assert_eq!(pool.mark_draining(3, 0, 0), vec![0]);
+        // Nothing new from it, first fit or fullest.
+        let ripe = Ripe { started: 1, finished: 1, ahead: 0 };
+        for _ in 0..4 {
+            let (p, _, _) = pool.take(BLOCK / 16, 1, REST, || Some(99)).unwrap();
+            assert_ne!(p.block, 0);
+            let (p, _, _) = pool.take_with(BLOCK / 16, 1, REST, ripe, true, || true, || Some(98)).unwrap();
+            assert_ne!(p.block, 0);
+        }
+        assert_eq!(pool.blocks(), 3, "the moved pieces fit in the holes of blocks 1 and 2");
+        // Its last piece back and rested: block 0 goes at once, whatever the spare rule keeps.
+        let given_back = REPACK[1].load(Ordering::Relaxed);
+        pool.give(quarters[0], REST);
+        pool.reclaim(2 * REST, SPARE, false);
+        assert!(pool.blocks[0].is_none());
+        assert_eq!(pool.blocks(), 2);
+        assert!(REPACK[1].load(Ordering::Relaxed) > given_back);
+    }
+
+    /// Repacking: a draining block that keeps holding as much (a texture there is not moved) is
+    /// given up after [`REPACK_STALL_MS`], takes new pieces again and is not marked again; one
+    /// that keeps emptying stays marked.
+    #[test]
+    fn a_draining_block_that_stops_emptying_is_given_up() {
+        let mut pool: Pool<u32> = Pool::new(SPARE, BLOCK);
+        let quarters: Vec<Piece> = (0..12).map(|_| pool.take(BLOCK / 4, 1, 0, || Some(7)).unwrap().0).collect();
+        // Blocks 0 and 1 keep a quarter each, block 2 three quarters.
+        for k in [1, 2, 3, 5, 6, 7, 11] {
+            pool.give(quarters[k], 0);
+        }
+        pool.reclaim(REST, SPARE, false);
+        // Two may drain: blocks 0 and 1 (a quarter each), not block 2 (three quarters).
+        let mut marked = pool.mark_draining(2, 0, 1_000);
+        marked.sort_unstable();
+        assert_eq!(marked, vec![0, 1]);
+        // Block 1's last quarter comes back: it is given back at once.
+        pool.give(quarters[4], 1_000);
+        pool.reclaim(1_000 + REST, SPARE, false);
+        assert!(pool.blocks[1].is_none());
+        // Block 0 still holds its quarter: kept while the stall time has not passed.
+        let given_up = REPACK[4].load(Ordering::Relaxed);
+        assert_eq!(pool.mark_draining(2, 0, 1_000 + REPACK_STALL_MS - 1), vec![0]);
+        // Then given up, and not marked again, though it is still the emptiest under half.
+        assert!(pool.mark_draining(2, 0, 1_000 + REPACK_STALL_MS).is_empty());
+        assert!(REPACK[4].load(Ordering::Relaxed) > given_up);
+        let b = pool.blocks[0].as_ref().unwrap();
+        assert!(!b.draining && b.stuck);
+        assert!(pool.mark_draining(2, 0, 10 * REPACK_STALL_MS).is_empty());
+        // It takes new pieces again (first fit: block 0's free three quarters come first).
+        let (p, _, _) = pool.take(BLOCK / 4, 1, 10 * REPACK_STALL_MS, || Some(99)).unwrap();
+        assert_eq!(p.block, 0);
+    }
+
     /// A pooled texture's piece comes back when its last reference goes, not
     /// before; its staging piece begins as zeros.
     #[test]
@@ -1373,6 +1596,12 @@ mod tests {
         unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut own) }.unwrap();
         let own = own.unwrap();
         assert!(!pooled(&own) && !crate::host::in_card_heap(&own), "an allocation of its own");
+        // Repacking: the block a texture lies in is read back from its piece; none for one
+        // of its own; and the query leaves no reference behind.
+        let block = block_of(&t);
+        assert!(block.is_some_and(|b| lock(&TEXTURES).blocks.get(b).is_some_and(Option::is_some)), "{block:?}");
+        assert_eq!(block_of(&own), None);
+        assert_eq!(crate::host::references(&t), 1);
         // A texture for want of room goes into free space of a block made
         // already (the one `t` lies in has room), never a new block.
         // SAFETY: a valid description.

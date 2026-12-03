@@ -1829,6 +1829,108 @@ pub(crate) fn grow_small(most: u64) -> usize {
     grew
 }
 
+/// Repacking (`crate::pool::repack_on`): the host copies of title textures
+/// that lie in draining texture blocks (`crate::pool::draining`) are taken out to be made again
+/// elsewhere, up to `most` bytes of them this call, as [`grow_small`] replaces one: made and
+/// uploaded from title memory at the next texture pass, its slots showing the old copy until
+/// that upload has run (`grown`), the old copy kept until the frames that may use it are done
+/// (`REPLACED`). Not those whose content the host's shaders or copies wrote (it is on the card
+/// alone), nor those made small for want of room ([`grow_small`]'s). Returns how many.
+#[cfg(windows)]
+pub(crate) fn repack(most: u64) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let draining = crate::pool::draining();
+    if draining.is_empty() {
+        return 0;
+    }
+    // Only the textures noted in the draining blocks ([`note_block`]) are looked at; an entry is
+    // checked (still a texture, still in that block) before it is moved, and one that could not be
+    // moved now is kept for the next pass.
+    let mut candidates: Vec<(usize, usize)> = {
+        let mut by = BY_BLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        draining.iter().flat_map(|&b| std::mem::take(by.entry(b).or_default()).into_iter().map(move |at| (b, at))).collect()
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+    let mut later: Vec<(usize, usize)> = Vec::new();
+    let mut moved = 0;
+    let mut bytes = 0u64;
+    {
+        let Some(all) = textures_now() else {
+            note_again(candidates);
+            return 0;
+        };
+        for (block, at) in candidates.drain(..) {
+            if bytes >= most {
+                later.push((block, at));
+                continue;
+            }
+            if !all.contains(&at) {
+                continue;
+            }
+            // SAFETY: in the table, under its lock: a texture leaves it before it is freed.
+            let r = unsafe { &*(at as *const Resource) };
+            if r.host.small.load(Relaxed) != 0 || crate::texture::host_wrote(at) {
+                continue;
+            }
+            let mut made = match r.host.made.try_lock() {
+                Ok(made) => made,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    later.push((block, at));
+                    continue;
+                }
+            };
+            let Some((host, _)) = made.as_ref() else { continue };
+            if crate::pool::block_of(&host.texture) != Some(block) {
+                continue;
+            }
+            let size = host.bytes;
+            crate::texture::unstage(at as This);
+            r.host.grown.store(true, Relaxed);
+            if let Some(old) = made.take() {
+                REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+            }
+            drop(made);
+            remade_due(r);
+            bytes += size;
+            moved += 1;
+        }
+    }
+    note_again(later);
+    crate::pool::REPACK[2].fetch_add(moved as u64, Relaxed);
+    crate::pool::REPACK[3].fetch_add(bytes, Relaxed);
+    moved
+}
+
+/// Title textures (their addresses) by the card block their host copy was cut from, noted
+/// when the copy is made ([`note_block`]). Entries go stale (a copy let go, a block given back and
+/// its place used again): [`repack`] checks each before it acts on it.
+#[cfg(windows)]
+static BY_BLOCK: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<usize>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Notes that title texture `at`'s new host copy `texture` lies in a card block, if it does.
+#[cfg(windows)]
+fn note_block(at: usize, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    if let Some(block) = crate::pool::block_of(texture) {
+        BY_BLOCK.lock().unwrap_or_else(|e| e.into_inner()).entry(block).or_default().push(at);
+    }
+}
+
+/// Puts entries [`repack`] took and did not act on back.
+#[cfg(windows)]
+fn note_again(entries: Vec<(usize, usize)>) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut by = BY_BLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (block, at) in entries {
+        by.entry(block).or_default().push(at);
+    }
+}
+
 /// The slots of title texture `r`, whose host copy was taken out to be made
 /// again with other levels, are due at the next texture pass (as if its
 /// memory had been mapped again: `descriptor::host::remapped`).
@@ -2394,6 +2496,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         host.filled = fills(&r.desc);
         if !host.filled {
             host.counted_as(census_kind(host.flags));
+        }
+        // Which card block it lies in, for repacking ([`repack`]).
+        if host.filled && crate::pool::repack_on() {
+            note_block(r as *const Resource as usize, &host.texture);
         }
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);

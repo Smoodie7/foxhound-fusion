@@ -1140,6 +1140,10 @@ const SMALL_PER_PASS: u32 = 512;
 /// Bytes (whole console layouts) of textures made small that a pass with room
 /// lets grow to their levels at most (`crate::resource::grow_small`).
 const GROW_PER_PASS: u64 = 64 << 20;
+
+/// Host copies made again elsewhere per texture pass while blocks drain
+/// (`crate::resource::repack`): 32 MiB of them, each detiled and uploaded again.
+const REPACK_PER_PASS: u64 = 32 << 20;
 /// Free bytes of the texture pool kept when copies made small grow there with
 /// the card short of room (`grow_small`).
 const GROW_KEEP_FREE: u64 = 512 << 20;
@@ -3989,6 +3993,11 @@ impl State {
                 // of 4.5 GB, for minutes): copies grown there take no more
                 // of it, and the small ones they replace go back there.
                 crate::resource::grow_small(free.min(GROW_PER_PASS));
+            }
+            // The textures of draining texture blocks made again elsewhere
+            // (`VICTORY_REPACK`), a part each pass.
+            if crate::pool::repack_on() {
+                crate::resource::repack(REPACK_PER_PASS);
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
