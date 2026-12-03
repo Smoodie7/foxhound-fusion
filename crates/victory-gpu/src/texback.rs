@@ -18,6 +18,18 @@
 //! reads are copied back too (about a megabyte per such list). The copy shows
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
+//!
+//! Copies and resolves into textures the title fills go back the same way
+//! (`VICTORY_COPY_BACK`; `0`: they stay on the host, as before): the title
+//! streams the small levels of a texture into memory by a copy, then samples
+//! them through a view it places over that memory, and such a view's host
+//! copy is filled from title memory, which the copy never reached: faces in
+//! blocks of colour, clothes in another texture's. Only the subresources a
+//! copy wrote go back, and of them only the 4 KiB pages that change; a
+//! copy's write goes into the memory whatever texture the title makes there
+//! or lets go after it, as the console's, and only a change of mapping stops
+//! it. After ProjectLeonida/mandy 804280d80 (NotRexed, `LEONIDA_COPY_BACK`)
+//! and voidopcode/vilocity ee93826 (GPL-3.0-or-later, as this).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -57,6 +69,13 @@ pub(crate) fn wanted(resource: This) -> bool {
         && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
 }
 
+/// Whether copies and resolves into textures the title fills go back into
+/// title memory (`VICTORY_COPY_BACK=0`: not, as before; `VICTORY_AB` can name
+/// it).
+pub(crate) fn copies_back() -> bool {
+    crate::toggled!("VICTORY_COPY_BACK")
+}
+
 /// An outstanding write to a specific allocation. Mapping and resource
 /// changes invalidate only the writes that could touch the replaced memory.
 struct Ticket {
@@ -64,6 +83,10 @@ struct Ticket {
     at: usize,
     end: usize,
     valid: AtomicBool,
+    /// The write of a copy or resolve: the console's copy writes the memory
+    /// whatever resource the title makes there or lets go after it, so only
+    /// a change of mapping stops it.
+    copy: bool,
     /// Held while a copy of it lands ([`land`]); an invalidation waits for
     /// it, so that nothing lands in memory after it was found changed.
     busy: Mutex<()>,
@@ -81,8 +104,8 @@ fn latest_only() -> bool {
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
-fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
-    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true), busy: Mutex::new(()) });
+fn track(owner: usize, at: usize, end: usize, copy: bool) -> Arc<Ticket> {
+    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true), copy, busy: Mutex::new(()) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
@@ -111,11 +134,11 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
 }
 
 pub(crate) fn released(owner: usize) {
-    invalidate(|ticket| ticket.owner == owner);
+    invalidate(|ticket| !ticket.copy && ticket.owner == owner);
 }
 
 pub(crate) fn replaced(at: usize) {
-    invalidate(|ticket| ticket.at == at);
+    invalidate(|ticket| !ticket.copy && ticket.at == at);
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
@@ -127,17 +150,50 @@ pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    /// The subresources that go back, a bit each (all: every bit).
+    subs: u64,
+}
+
+/// The bit of subresource `sub` (all: `None`, or one past the 64th).
+fn sub_bits(sub: Option<u32>) -> u64 {
+    sub.and_then(|s| 1u64.checked_shl(s)).unwrap_or(u64::MAX)
+}
+
+/// Whether subresource `i` is one of `subs` ([`Target::subs`]); past the
+/// 64th, every one is.
+fn has(subs: u64, i: usize) -> bool {
+    u32::try_from(i).ok().and_then(|i| 1u64.checked_shl(i)).is_none_or(|bit| subs & bit != 0)
 }
 
 impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
+        Self::make(resource, false, u64::MAX)
+    }
+
+    /// For a copy or resolve into `resource` that wrote its subresource
+    /// `sub` (all of them: `None`).
+    pub(crate) fn copied(resource: This, sub: Option<u32>) -> Option<Self> {
+        Self::make(resource, true, sub_bits(sub))
+    }
+
+    /// The list also wrote subresource `sub` of it (all: `None`).
+    pub(crate) fn also(&mut self, sub: Option<u32>) {
+        self.subs |= sub_bits(sub);
+    }
+
+    fn make(resource: This, copy: bool, subs: u64) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
-        let copy = crate::resource::host_copy(resource)?;
+        let host = crate::resource::host_copy(resource)?;
+        // A host copy from a later level than the title's first has
+        // subresources numbered otherwise than the title's.
+        if host.base != 0 {
+            return None;
+        }
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
-        let ticket = track(resource as usize, at, end);
-        Some(Self { copy, layout, ticket })
+        let ticket = track(resource as usize, at, end, copy);
+        Some(Self { copy: host, layout, ticket, subs })
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
@@ -153,6 +209,8 @@ pub(crate) struct Back {
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    /// The subresources it holds ([`Target::subs`]).
+    subs: u64,
 }
 
 /// Whether read-back buffers of textures copied back are kept for the next copy of the same size
@@ -293,6 +351,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     }
     let buffer = read_back_buffer(host, total)?;
     for (i, footprint) in footprints.iter().enumerate() {
+        if !has(target.subs, i) {
+            continue;
+        }
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(&buffer) },
@@ -308,7 +369,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, size: total, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, size: total, footprints, rows, mips, layout: target.layout, ticket: target.ticket, subs: target.subs })
 }
 
 /// Once a list has run: its copies back land, the latest of each texture
@@ -322,8 +383,9 @@ pub(crate) fn land_all(backs: &[Back]) {
         return;
     }
     for (i, back) in backs.iter().enumerate() {
-        let key = (back.ticket.owner, back.ticket.at, back.ticket.end);
-        if backs[i + 1..].iter().any(|later| (later.ticket.owner, later.ticket.at, later.ticket.end) == key) {
+        // (A copy's read-back of one level is not another level's: the subresources are part of the key.)
+        let key = (back.ticket.owner, back.ticket.at, back.ticket.end, back.subs);
+        if backs[i + 1..].iter().any(|later| (later.ticket.owner, later.ticket.at, later.ticket.end, later.subs) == key) {
             let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
             if n == 1 || n.is_power_of_two() {
                 tracing::info!(skipped = n, "texture readbacks left out for a later copy of the same texture in the list (VICTORY_READBACK_LATEST)");
@@ -359,6 +421,8 @@ pub(crate) fn land(back: &Back) {
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
     }
+    // What title memory held, for a copy's write: only the pages that change go back ([`changed_pages`]).
+    let before = if back.ticket.copy { tiled.clone() } else { Vec::new() };
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
@@ -367,6 +431,9 @@ pub(crate) fn land(back: &Back) {
         }
     }
     for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
+        if !has(back.subs, i) {
+            continue;
+        }
         let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
         let f = footprint.Footprint;
         let pitch = f.RowPitch as usize;
@@ -399,6 +466,23 @@ pub(crate) fn land(back: &Back) {
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
+    if back.ticket.copy {
+        let mut bytes = 0usize;
+        for (start, end) in changed_pages(&before, &tiled) {
+            crate::host::copy_mapped((at + start) as *mut u8, tiled[start..].as_ptr(), end - start, true);
+            bytes += end - start;
+        }
+        let copies = COPIES[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let total = COPIES[1].fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64;
+        if copies.is_power_of_two() || copies.is_multiple_of(1024) {
+            tracing::info!(
+                copies,
+                bytes = total,
+                "copies into textures the title fills, put into title memory since the start (VICTORY_COPY_BACK)"
+            );
+        }
+        return;
+    }
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
@@ -406,16 +490,73 @@ pub(crate) fn land(back: &Back) {
     }
 }
 
+/// Since the start: copies and resolves put into title memory
+/// ([`copies_back`]), and the bytes of the pages they changed.
+static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The runs of 4 KiB pages (from the texture's start) in which `new`
+/// differs from `old`, as byte ranges; `old` shorter than `new`: all of it.
+fn changed_pages(old: &[u8], new: &[u8]) -> Vec<(usize, usize)> {
+    const PAGE: usize = 4096;
+    if old.len() < new.len() {
+        return if new.is_empty() { Vec::new() } else { vec![(0, new.len())] };
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, (a, b)) in old.chunks(PAGE).zip(new.chunks(PAGE)).enumerate() {
+        if a == b {
+            continue;
+        }
+        let (start, end) = (i * PAGE, i * PAGE + b.len());
+        match runs.last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ => runs.push((start, end)),
+        }
+    }
+    runs
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A copy's write goes back whatever the title makes or lets go there,
+    /// but not after a change of mapping.
+    #[test]
+    fn a_copy_goes_back_whatever_is_made_or_let_go_there_but_not_after_a_remap() {
+        let copy = track(0x7e57_c0b1, 0xb000, 0xc000, true);
+        released(0x7e57_c0b1);
+        replaced(0xb000);
+        assert!(copy.valid.load(Ordering::Acquire));
+        remapped(0xb800, 0x100);
+        assert!(!copy.valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn only_changed_pages_go_back() {
+        let old = vec![0u8; 4096 * 5 + 100];
+        let mut new = old.clone();
+        new[4096 + 7] = 1;
+        new[4096 * 2] = 1;
+        new[4096 * 5 + 99] = 1;
+        assert_eq!(changed_pages(&old, &new), vec![(4096, 4096 * 3), (4096 * 5, 4096 * 5 + 100)]);
+        assert!(changed_pages(&old, &old).is_empty());
+        assert_eq!(changed_pages(&[], &new), vec![(0, new.len())]);
+    }
+
+    #[test]
+    fn subresources_go_back_by_their_bits() {
+        assert!(has(sub_bits(Some(3)), 3) && !has(sub_bits(Some(3)), 2));
+        assert!(has(sub_bits(None), 0) && has(sub_bits(Some(70)), 5));
+        // Past the 64th, every subresource goes back.
+        assert!(has(sub_bits(Some(1)), 80));
+        assert_eq!(sub_bits(Some(0)) | sub_bits(Some(2)), 0b101);
+    }
+
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {
-        let first = track(91, 0x1000, 0x2000);
-        let next = track(92, 0x2000, 0x3000);
-        let far = track(93, 0x4000, 0x5000);
+        let first = track(91, 0x1000, 0x2000, false);
+        let next = track(92, 0x2000, 0x3000, false);
+        let far = track(93, 0x4000, 0x5000, false);
 
         remapped(0x0f00, 0x200);
         assert!(!first.valid.load(Ordering::Acquire));
@@ -426,6 +567,6 @@ mod tests {
 
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
-        assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+        assert!(track(94, 0x2000, 0x3000, false).valid.load(Ordering::Acquire));
     }
 }

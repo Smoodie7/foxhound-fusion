@@ -2826,6 +2826,41 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// Whether what a dynamic slot shows is kept by the list that took the slot, not by the slot. A dynamic slot is a
+/// list's from when its tables take it until the list's submissions have run (`crate::list::recycle` gives it back,
+/// then resets the host list), and a list keeps what it is told to until its reset. Each slot kept its resource
+/// itself instead: its lock, a reference taken and the old one retired, for every slot of every table made afresh
+/// (`keep_ref` 5.4 % of the list threads' samples under `make_listed`, in mandy's profile `list-d58`). A list sees
+/// the same few resources in most of its slots; it keeps each once ([`HostList::keep_once`]). Only while a list binds
+/// on the thread ([`keeping`]). After ProjectLeonida/mandy 9899a9801 (NotRexed, `LEONIDA_KEEP_BY_LIST`), from
+/// ReZOnGithub/VIctory-lap 1641cb6 (GPL-3.0-or-later): by turns of 4 s standing (mandy's runs d65) the frame's median
+/// -1.33 +-0.58 and -0.51 +-0.25 ms. `VICTORY_KEEP_BY_LIST=0`: each slot keeps its own, as before.
+fn keep_by_list() -> bool {
+    crate::toggled!("VICTORY_KEEP_BY_LIST")
+}
+
+thread_local! {
+    /// The list that binds on this thread now ([`keeping`]); null: none.
+    static KEEPER: std::cell::Cell<*const crate::host::HostList> = const { std::cell::Cell::new(std::ptr::null()) };
+    /// The resources this thread had a list keep: (the list, its resets), their addresses.
+    static KEPT_SEEN: std::cell::RefCell<((usize, u64), std::collections::HashSet<usize>)> =
+        std::cell::RefCell::new(((0, 0), std::collections::HashSet::new()));
+}
+
+/// While it lives, dynamic slots made on this thread have what they show kept by its list ([`keep_by_list`]).
+pub(crate) struct Keeping(*const crate::host::HostList);
+
+/// See [`Keeping`]: `list` is the one whose tables are being made, which takes the dynamic slots.
+pub(crate) fn keeping(list: &crate::host::HostList) -> Keeping {
+    Keeping(KEEPER.replace(std::ptr::from_ref(list)))
+}
+
+impl Drop for Keeping {
+    fn drop(&mut self) {
+        KEEPER.set(self.0);
+    }
+}
+
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
 /// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
@@ -5372,10 +5407,45 @@ impl HostHeap {
         }
     }
 
+    /// With [`keep_by_list`]: a dynamic slot made while a list binds on this thread ([`keeping`]) has what it shows
+    /// kept by that list, once for all of the list's slots that show it. Whether that was done.
+    fn kept_by_list(&self, index: u32, resource: Option<&ID3D12Resource>) -> bool {
+        if index < self.count || index >= self.count + self.dynamic || !keep_by_list() {
+            return false;
+        }
+        let list = KEEPER.get();
+        if list.is_null() {
+            return false;
+        }
+        if let Some(resource) = resource {
+            // SAFETY: set by `keeping` from a list borrowed while its guard lives, on this thread; the guard takes
+            // it back.
+            let list = unsafe { &*list };
+            // What this thread had the list keep since its last reset, asked in this thread's memory: what a list
+            // keeps it keeps until its next reset.
+            let key = (std::ptr::from_ref(list) as usize, list.resets());
+            let raw = windows::core::Interface::as_raw(resource) as usize;
+            let fresh = KEPT_SEEN.with_borrow_mut(|seen| {
+                if seen.0 != key {
+                    seen.0 = key;
+                    seen.1.clear();
+                }
+                seen.1.insert(raw)
+            });
+            if fresh {
+                list.keep_once(resource);
+            }
+        }
+        true
+    }
+
     /// Replaces slot `index`'s retained resource with `resource` and returns
     /// the previously held resource if replaced (without retiring if the raw
     /// COM pointer matches).
     fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+        if self.kept_by_list(index, resource.as_ref()) {
+            return None;
+        }
         let slot = self.kept.get(index as usize)?;
         use windows::core::Interface;
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -5390,6 +5460,9 @@ impl HostHeap {
     /// Holds `resource` in slot `index` and returns the previously held
     /// resource if replaced (without cloning when the raw COM pointer matches).
     fn replace_kept_ref(&self, index: u32, resource: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
+        if self.kept_by_list(index, resource) {
+            return None;
+        }
         let slot = self.kept.get(index as usize)?;
         use windows::core::Interface;
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());

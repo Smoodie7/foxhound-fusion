@@ -1925,6 +1925,8 @@ pub(crate) struct HostList {
     /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
     /// skips locking `deferred` on lists with none.
     has_prelude_uploads: std::sync::atomic::AtomicBool,
+    /// How often the list was reset ([`HostList::resets`]).
+    resets: std::sync::atomic::AtomicU64,
     /// The list that runs those transitions just before this one: taken
     /// from [`PRELUDES`] when a submission of the list first needs one, given
     /// back when the list is reset (every submission of it has run).
@@ -3736,6 +3738,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Resources [`HostList::keep_once`] kept, by address.
+    kept_once: std::collections::HashSet<usize>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -5988,6 +5992,7 @@ impl Host {
                 twins: Mutex::default(),
                 prof: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
+                resets: std::sync::atomic::AtomicU64::new(0),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -8956,6 +8961,7 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.resets.fetch_add(1, Ordering::Relaxed);
         *self.deferred() = Deferred::default();
         // Its writes ran (every submission of the recording has): its query answers go.
         self.queries.lock().unwrap_or_else(|e| e.into_inner()).reset();
@@ -9322,9 +9328,27 @@ impl HostList {
             return;
         }
         let mut deferred = self.deferred();
-        if !deferred.back_wanted.iter().any(|target| target.owner() == resource as usize)
-            && let Some(target) = crate::texback::Target::new(resource)
-        {
+        if let Some(target) = deferred.back_wanted.iter_mut().find(|target| target.owner() == resource as usize) {
+            // (Shaders may write any of its subresources: all go back, whatever a copy of this list wrote before.)
+            target.also(None);
+        } else if let Some(target) = crate::texback::Target::new(resource) {
+            deferred.back_wanted.push(target);
+        }
+    }
+
+    /// A copy or resolve was recorded into title texture `resource`, one the
+    /// title fills, writing its subresource `sub` (all of them: `None`): the
+    /// list copies what it wrote back into title memory when it closes
+    /// ([`crate::texback`], `VICTORY_COPY_BACK`). After ProjectLeonida/mandy
+    /// 804280d80 (NotRexed).
+    pub(crate) fn texture_copied(&self, resource: crate::object::This, sub: Option<u32>) {
+        if !crate::texback::copies_back() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        if let Some(target) = deferred.back_wanted.iter_mut().find(|target| target.owner() == resource as usize) {
+            target.also(sub);
+        } else if let Some(target) = crate::texback::Target::copied(resource, sub) {
             deferred.back_wanted.push(target);
         }
     }
@@ -10036,6 +10060,22 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// How often the list was reset (what [`HostList::keep_once`] kept stays kept until this moves).
+    pub(crate) fn resets(&self) -> u64 {
+        self.resets.load(Ordering::Relaxed)
+    }
+
+    /// [`HostList::keep`] of a resource the list may be asked to keep many times (what its dynamic descriptor slots
+    /// show, `crate::descriptor::host::keep_by_list`): kept the first time. Whether this was the first.
+    pub(crate) fn keep_once(&self, resource: &ID3D12Resource) -> bool {
+        let mut deferred = self.deferred();
+        if !deferred.kept_once.insert(resource.as_raw() as usize) {
+            return false;
+        }
+        deferred.kept.push(windows::core::IUnknown::from(resource.clone()));
+        true
     }
 
     /// Whether this is the first time since the reset that the list asks
