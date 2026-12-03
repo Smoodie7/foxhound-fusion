@@ -113,7 +113,20 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = PC_TEXTURES.try_lock() {
         pool.reclaim(tick, host_limit, true);
     }
+    // After ProjectLeonida/mandy 0a2c75d84 (NotRexed), VICTORY_SMALL_BUFFER_POOL.
+    small::room(
+        tick,
+        if crate::residency::critical_commit() {
+            0
+        } else if pressure {
+            1
+        } else {
+            small::KEPT
+        },
+    );
 }
+
+pub(crate) mod small;
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
@@ -470,8 +483,15 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
+        self.give_at(piece, now + REST);
+    }
+
+    /// Gives `piece` back to be used again from `ready` (ms) on (a pool of
+    /// pieces that waited for their submissions elsewhere, [`small`]: at
+    /// once). After ProjectLeonida/mandy (b759677d8).
+    fn give_at(&mut self, piece: Piece, ready: u64) {
         self.resting_bytes += piece.len;
-        self.resting.push_back((now + REST, piece));
+        self.resting.push_back((ready, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -581,9 +601,10 @@ pub(crate) fn log() {
 }
 
 /// For the memory by holder (`crate::host::prof`): the bytes of the blocks
-/// of textures (the card's) and of staging buffers (the PC's, shared).
+/// of textures (the card's) and of staging buffers and small upload and shared buffers (the PC's, shared).
 pub(crate) fn blocks_bytes() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * texture_block(), lock(&STAGING).blocks() as u64 * BLOCK]
+    let [uploads, shared] = small::blocks_bytes();
+    [lock(&TEXTURES).blocks() as u64 * texture_block(), lock(&STAGING).blocks() as u64 * BLOCK + uploads + shared]
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
