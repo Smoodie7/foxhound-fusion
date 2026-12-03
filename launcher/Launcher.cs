@@ -897,7 +897,7 @@ namespace Foxhound
             "VICTORY_LAUNCHER_DIR",
             "VICTORY_RT_WALKS", "VICTORY_AMBIENT_SHAPE", "VICTORY_STREAMLINE_NO_ROUTE", "VICTORY_DPI_AWARE", "VICTORY_DISPLAY_MODE",
             "VICTORY_PLACED_TITLE", "VICTORY_ALIAS_DIRECT", "VICTORY_COPY_SCOPED", "VICTORY_LAND_SAME", "VICTORY_QUICK_FIND_WINDOWS", "VICTORY_TAKE_BLOCKS", "VICTORY_WC_SUBRANGE_NO_BACK", "VICTORY_BATCH_HEAP_READS",
-            "VICTORY_COPY_BACK", "VICTORY_PARTIAL_WRITTEN", "VICTORY_KEEP_BY_LIST", "VICTORY_ENTRY_ONCE", "VICTORY_SMALL_BUFFER_POOL", "VICTORY_PLACED_SHARDS", "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE", "VICTORY_WINDOWS_BAR_MB",
+            "VICTORY_COPY_BACK", "VICTORY_PARTIAL_WRITTEN", "VICTORY_KEEP_BY_LIST", "VICTORY_ENTRY_ONCE", "VICTORY_SMALL_BUFFER_POOL", "VICTORY_PLACED_SHARDS", "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE", "VICTORY_WINDOWS_BAR_MB", "VICTORY_REPACK",
             "VICTORY_ANISOTROPY", "VICTORY_ANISOTROPY_ALL", "VICTORY_TEXTURE_LOD_BIAS",
             "VICTORY_CHARACTER_WAIT", "VICTORY_WINDOW_BACKOFF",
         };
@@ -3657,6 +3657,7 @@ namespace Foxhound
             i.RedirectStandardOutput = true; i.RedirectStandardError = true;
             i.StandardOutputEncoding = Encoding.UTF8; i.StandardErrorEncoding = Encoding.UTF8;
             i.WorkingDirectory = folder;
+            FoldDuplicateVariables();
             // Switches left over in this session do not reach the run (those it hands on are in `env`).
             List<string> old = new List<string>();
             foreach (System.Collections.DictionaryEntry e in i.EnvironmentVariables)
@@ -3664,6 +3665,29 @@ namespace Foxhound
             foreach (string k in old) i.EnvironmentVariables.Remove(k);
             foreach (KeyValuePair<string, string> p in env) i.EnvironmentVariables[p.Key] = p.Value;
             return i;
+        }
+
+        // One variable under two names that differ by case only (NO_PROXY and no_proxy, as a Unix shell or a proxy tool
+        // can leave them) made ProcessStartInfo.EnvironmentVariables throw "Item has already been added", and every start
+        // failed with "Could not prepare" (issue of PR #559). Each such variable is kept once in this process, with the
+        // value of the first name, before a child's environment is read. (PR #559's fix sets ProcessStartInfo's
+        // `_environmentVariables`, a .NET Core field: the .NET Framework 4 this launcher runs on has none.)
+        static void FoldDuplicateVariables()
+        {
+            Dictionary<string, string> seen = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            List<string> twice = new List<string>();
+            foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables())
+            {
+                string key = e.Key.ToString();
+                if (!seen.ContainsKey(key)) seen[key] = e.Value == null ? "" : e.Value.ToString();
+                else if (!twice.Contains(key)) twice.Add(key);
+            }
+            foreach (string key in twice)
+            {
+                // Windows removes one name a call, matched without case.
+                for (int n = 0; n < 8 && Environment.GetEnvironmentVariable(key) != null; n++) Environment.SetEnvironmentVariable(key, null);
+                Environment.SetEnvironmentVariable(key, seen[key]);
+            }
         }
 
         internal int RunTool(string arguments, Dictionary<string, string> env, string logFile, Action<string> line)
