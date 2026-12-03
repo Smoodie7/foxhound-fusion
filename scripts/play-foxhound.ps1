@@ -56,6 +56,8 @@ $settings = @{
     VICTORY_LEVELS_ON_DEMAND = '0'
     VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
     VICTORY_QUEUE_HOST_TEXTURES = '0'
+    # The copy behind an aliased R9G9B9E5 view goes from texture to texture, not through a buffer (mandy: -2.6 ms a frame)
+    VICTORY_ALIAS_DIRECT = '1'
     # A frame's texture passes within 8 ms together; helpers woken at each submission's start (PR #13)
     VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'
     VICTORY_SUBMIT_SPLIT = '1'; VICTORY_ASK_FIRST = '1'; VICTORY_OFF_LINE = '1'
