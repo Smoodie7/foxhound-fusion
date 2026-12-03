@@ -1258,6 +1258,7 @@ namespace Foxhound
                 if (!env.ContainsKey("VICTORY_VRAM_BUDGET_MB") && card.Gb > 4) env["VICTORY_VRAM_BUDGET_MB"] = ((int)((card.Gb - 2.5) * 1024)).ToString();
             }
             // The card's memory the layer plans with: the limit chosen (or Lossless Scaling's), else the card's.
+            double ramGb = MemoryCheck.RamGb();
             double planGb = card.Gb, planMb;
             string budgetMb;
             if (env.TryGetValue("VICTORY_VRAM_BUDGET_MB", out budgetMb) && double.TryParse(budgetMb, out planMb) && planMb > 0)
