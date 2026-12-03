@@ -49,10 +49,15 @@ Ti SUPER) were of the older base and are not repeated here.
 2. Start `Foxhound.exe` and point it at the folder of the program you supply, as with foxhound (title profiles: see
    foxhound's *Title profiles* below). It uses foxhound's settings (`%LOCALAPPDATA%\foxhound\launcher.ini`) and saves
    (`%LOCALAPPDATA%\victory\data`), so an existing foxhound setup carries over. **Back up your saves first.**
-3. For DLSS and frame generation, set the folder of NVIDIA's Streamline SDK in the launcher (NVIDIA's licence does
+3. **Load a title profile** for your executable (launcher: **Load title profile…**; foxhound's *Title profiles*
+   below). Since foxhound 0.8.3, and so in this fork, everything specific to one program comes from it: without one
+   the layer runs, but textures in the console's packed format (BCPack) are not decoded (wrong or black surfaces),
+   and the program's patches (native output, upscaler route, frame rate) and shader roles are off. None is
+   distributed here.
+4. For DLSS and frame generation, set the folder of NVIDIA's Streamline SDK in the launcher (NVIDIA's licence does
    not let it be shipped here). On an RTX 20, 30 or 40 card, Frame Generation 3x or 4x downloads MFG Unlocker once
    (pinned release, checked against its author's SHA-256) into `%LOCALAPPDATA%\victory\mfg-unlocker`.
-4. Press **Play**. The first start of a new build translates the program's shaders and compiles its pipelines again
+5. Press **Play**. The first start of a new build translates the program's shaders and compiles its pipelines again
    (a few minutes; the window shows the share done and the time left).
 
 ## Build
