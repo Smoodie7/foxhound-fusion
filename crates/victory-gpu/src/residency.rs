@@ -607,7 +607,9 @@ pub(crate) fn refresh() {
             // whether the PC filled up with our memory or another program's.
             let (working, private) = process_memory();
             tracing::info!(
-                "host memory pressure in the last {seen} s: {under} s (physical free {} MB of {} MB, commit left {} MB under the                  limit of {} MB, which the pagefiles may grow by {} MB more; this process: {} MB committed, {} MB in physical                  memory; VICTORY_PRESSURE_RELATIVE={})",
+                "host memory pressure in the last {seen} s: {under} s (physical free {} MB of {} MB, commit left {} MB under the \
+                 limit of {} MB, which the pagefiles may grow by {} MB more; this process: {} MB committed, {} MB in physical \
+                 memory; VICTORY_PRESSURE_RELATIVE={})",
                 physical >> 20,
                 status.ullTotalPhys >> 20,
                 status.ullAvailPageFile >> 20,
