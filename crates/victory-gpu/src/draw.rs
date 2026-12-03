@@ -266,6 +266,32 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
+/// The milliseconds of the pass over every texture slot due that a draw of the title's decoration
+/// bake runs first (`VICTORY_BAKE_PASS_MS`; unset or 0: no such pass; `all`: all of
+/// [`early_budgets`]' bake budget, as before). The bake's own sources are brought up to date after
+/// it whatever this says ([`State::bring_bake_sources`]), and the uploads ahead are still waited for.
+///
+/// Why: a bake picks some 11-16 slots, and the pass before it uploaded every slot due, thousands
+/// at once: 8,100 slots and 322 ms before a bake of 13 sources (3 of them already current), 154 ms
+/// before another — the frame spikes of play in light scenes (session of 2026-12-02). What the pass
+/// leaves is uploaded by the pass of the frames after, as it is every frame. Without that pass, in
+/// the session after: 256 bakes of 1-4 ms each, every source brought up to date (none failed),
+/// frames with bakes no longer longer than those without, and characters and textures as before.
+fn bake_pass_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = match std::env::var("VICTORY_BAKE_PASS_MS").ok().as_deref().map(str::trim) {
+            Some("all") => u64::MAX,
+            Some(v) => v.parse::<u64>().unwrap_or(0),
+            None => 0,
+        };
+        if ms != u64::MAX {
+            tracing::info!(ms, "the pass over every texture slot due before a decoration bake, at most (VICTORY_BAKE_PASS_MS; all: as before)");
+        }
+        ms
+    })
+}
+
 /// Whether a draw of the title's bake finds the textures it picks by index
 /// as title memory has them at that moment (`VICTORY_BAKE_EXACT=0`: as the
 /// pass leaves them, as before). The pass looks at a slot whose memory was
@@ -3560,7 +3586,9 @@ impl State {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
-                let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+                // (The pass over every slot due gets at most `bake_pass_ms`; the wait above and the
+                // bake's own sources below keep the whole budget.)
+                let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed)).min(bake_pass_ms());
                 let run_pass = left > 0
                     && (first
                         || !exact
