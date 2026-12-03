@@ -853,6 +853,9 @@ namespace Foxhound
             // The copy behind an aliased R9G9B9E5 view goes from texture to texture, not through a buffer (mandy, RTX 4060 Ti:
             // -2.6 ms a frame; PR #548).
             "VICTORY_ALIAS_DIRECT=1",
+            // A title copy or placed write in a submission's steps forgets only the copies refreshed ahead that it touches,
+            // not all of them (mandy, RX 6800: frame -2.2 ms median; PR #552).
+            "VICTORY_COPY_SCOPED=1",
         };
 
         // Switches the launcher's own process may carry (set in Windows) that it hands on: Info() strips every other
@@ -887,7 +890,7 @@ namespace Foxhound
             "VICTORY_PIPELINE_REWAIT", "VICTORY_FACE_SHAPES_WAIT_MS", "VICTORY_PIPELINE_JOURNAL", "VICTORY_BCPACK_NEUTRAL", "VICTORY_D3D12_CHECK",
             "VICTORY_LAUNCHER_DIR",
             "VICTORY_RT_WALKS", "VICTORY_AMBIENT_SHAPE", "VICTORY_STREAMLINE_NO_ROUTE", "VICTORY_DPI_AWARE", "VICTORY_DISPLAY_MODE",
-            "VICTORY_PLACED_TITLE", "VICTORY_ALIAS_DIRECT", "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE", "VICTORY_WINDOWS_BAR_MB",
+            "VICTORY_PLACED_TITLE", "VICTORY_ALIAS_DIRECT", "VICTORY_COPY_SCOPED", "VICTORY_LAND_SAME", "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE", "VICTORY_WINDOWS_BAR_MB",
             "VICTORY_ANISOTROPY", "VICTORY_ANISOTROPY_ALL", "VICTORY_TEXTURE_LOD_BIAS",
             "VICTORY_CHARACTER_WAIT", "VICTORY_WINDOW_BACKOFF",
         };

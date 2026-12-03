@@ -78,9 +78,12 @@ $settings = @{
     VICTORY_EARLY_DEPTH = '1'
     # Pipelines the program makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
-    # (KEEP_SHOWN, QUEUE_SNAPSHOT and PRESSURE_RELATIVE are no longer set here: the layer's defaults decide, as for
-    # the launcher. 0.8.3 set KEEP_SHOWN=2, QUEUE_SNAPSHOT=1 and, above 16 GB of RAM, PRESSURE_RELATIVE=1 together
-    # with 24 ms texture passes; the gain was measured for the four together, never one by one.)
+    # A rewritten texture slot keeps what it showed until the new texture is up; the texture queue taken as a
+    # snapshot (with 24 ms passes and, below, memory pressure by the PC's size: 19.9 -> 25.1 fps median at Recommended)
+    VICTORY_KEEP_SHOWN = '2'; VICTORY_QUEUE_SNAPSHOT = '1'
+    # A title copy or placed write in a submission's steps forgets only the copies refreshed ahead that it touches
+    # (host.rs, title_written_at), not all of them. After mandy: RX 6800, frame -2.2 ms (+-1.0) median. '0' in -More: all.
+    VICTORY_COPY_SCOPED = '1'
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
