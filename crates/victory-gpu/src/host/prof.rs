@@ -438,6 +438,17 @@ pub(crate) fn presented() {
 /// and the passes that took it longest, then the memory by holder.
 pub(crate) fn line() {
     if !on() {
+        // Without the profile the memory by holder still comes once a minute (every 12th
+        // line): VRAM that grows past the budget over a session while the texture pool
+        // stays flat (#133) shows whose it is in any log (fusion/ram 22c1103).
+        // `VICTORY_MEMORY_LINE=0`: not without the profile.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static MEMORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *MEMORY.get_or_init(|| !std::env::var("VICTORY_MEMORY_LINE").is_ok_and(|v| v.trim() == "0"))
+            && N.fetch_add(1, Relaxed) % 12 == 11
+        {
+            memory_line();
+        }
         return;
     }
     memory_line();
@@ -506,7 +517,7 @@ pub(crate) fn line() {
     );
 }
 
-/// The card's memory by holder (every 5 s with the profile on).
+/// The card's memory by holder (every 5 s with the profile on, else once a minute).
 fn memory_line() {
     let Some(host) = host() else {
         return;
@@ -528,7 +539,7 @@ fn memory_line() {
     };
     let ours = textures[1] + tiles + copies + twins + windows + mapped + room + profile;
     tracing::info!(
-        "card memory by holder (VICTORY_PROFILE): the card's {} MB in use of a budget of {} MB; ours {} MB: host textures {} \
+        "card memory by holder: the card's {} MB in use of a budget of {} MB; ours {} MB: host textures {} \
          ({} MB; the title fills {} MB, targets and twins {} MB), tile heaps {} MB, copies of title memory {} MB (their hashes \
          {} MB), windows {} MB, windows the CPU maps {} MB, free in texture blocks {} MB (blocks {} MB), the profile {} MB; \
          not counted by us (driver, DLSS and frame generation, pipelines, swap chain, our small buffers) {} MB; the PC's memory \
