@@ -4769,6 +4769,55 @@ pub(crate) extern "system" fn create_at_address(
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// `VICTORY_PLACED_SHARDS` (on unless `0`; `VICTORY_AB` can switch it): a placed texture found
+/// before ([`texture_at`]) by any thread is found again in one of [`PLACED_SHARD_COUNT`] tables read
+/// under a shared lock, behind a thread's own table ([`PLACED_SEEN`]) and in front of
+/// [`PLACED_TEXTURES`] and its one lock: the list threads' first look at a texture, and every look
+/// with `VICTORY_THIN_LOOKUPS=0`, no longer queue on that lock (a key of 60 bytes, a tree of some 16
+/// levels). With this on, the diagnostics' count of filler twins runs only with `VICTORY_PLACED_TWINS=1`.
+/// What a table holds is never taken out: [`PLACED_TEXTURES`] keeps its resources for the run.
+/// After ProjectLeonida/mandy 3472e6e6a (NotRexed), LEONIDA_PLACED_SHARDS.
+#[cfg(windows)]
+fn placed_shards() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PLACED_SHARDS_TEST.get() {
+        return on;
+    }
+    crate::toggled!("VICTORY_PLACED_SHARDS")
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    /// A test's own setting of [`placed_shards`] on its thread.
+    static PLACED_SHARDS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The tables in front of [`PLACED_TEXTURES`] ([`placed_shards`]).
+#[cfg(windows)]
+const PLACED_SHARD_COUNT: usize = 64;
+
+#[cfg(windows)]
+type PlacedFound = std::collections::HashMap<(u64, [u32; 14]), usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+#[cfg(windows)]
+static PLACED_FOUND: std::sync::LazyLock<Vec<std::sync::RwLock<PlacedFound>>> =
+    std::sync::LazyLock::new(|| (0..PLACED_SHARD_COUNT).map(|_| Default::default()).collect());
+
+/// The table of [`PLACED_FOUND`] for a placed texture.
+#[cfg(windows)]
+fn placed_shard(address: u64, key: &[u32; 14]) -> &'static std::sync::RwLock<PlacedFound> {
+    // The address and the width, height and format words, mixed; the top bits pick the table.
+    let mixed = (address ^ (u64::from(key[2]) << 40) ^ (u64::from(key[3]) << 20) ^ u64::from(key[8])).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    &PLACED_FOUND[(mixed >> 58) as usize % PLACED_SHARD_COUNT]
+}
+
+/// Whether the filler twins are counted with [`placed_shards`] on (`VICTORY_PLACED_TWINS=1`).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn placed_twins_counted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_TWINS").is_some_and(|v| v == "1"))
+}
+
 #[cfg(windows)]
 thread_local! {
     /// What [`texture_at`] found on this thread, by its key ([`quick_lookups`]).
@@ -4932,6 +4981,14 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     {
         return Some(r as This);
     }
+    // Found before by any thread: found again under a shared lock (`placed_shards`).
+    let shards = placed_shards();
+    if shards
+        && let Some(&r) = placed_shard(address, desc).read().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc))
+    {
+        placed_seen(address, desc, r);
+        return Some(r as This);
+    }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). Diagnostics builds only: without
@@ -4939,7 +4996,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // so far at this address) scan on every new raw description -- does
     // not exist, not just "does nothing"; see `PLACED_RAW`.
     #[cfg(feature = "diagnostics")]
-    if raw != key {
+    if raw != key && (!shards || placed_twins_counted()) {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
@@ -4953,8 +5010,15 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    // (Into the tables in front under the big table's lock: that lock is never taken under theirs.)
+    let found = |r: usize| {
+        if shards {
+            placed_shard(address, desc).write().unwrap_or_else(|e| e.into_inner()).insert((address, *desc), r);
+        }
+    };
     if let Some(&r) = map.get(&(address, *desc)) {
         drop(map);
+        found(r);
         placed_seen(address, desc, r);
         return Some(r as This);
     }
@@ -4977,6 +5041,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    found(out as usize);
     drop(map);
     placed_seen(address, desc, out as usize);
     crate::texture::placed_in_host_written(address, desc);
@@ -6855,6 +6920,57 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// [`texture_at`] finds a placed texture again as `VICTORY_PLACED_SHARDS` says: the same resource for
+    /// the same address and description, whatever filler the description comes with, from any thread, and
+    /// found in the tables in front of the one lock (and not there with the switch off).
+    #[cfg(windows)]
+    #[test]
+    fn placed_shards_find_what_was_found_before() {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+        // Addresses no other texture has: reserved, and never read (no host copy is asked for).
+        // SAFETY: a reservation of our own that stays.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 << 16, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+        assert!(base != 0);
+        let at = |i: u64| base + (i << 16);
+        let key = [3u32, 0, 0, 0, 16, 0, 16, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let in_front = |address: u64, desc: &[u32; 14]| {
+            placed_shard(address, desc).read().unwrap().get(&(address, *desc)).map(|&r| r as This)
+        };
+        PLACED_SHARDS_TEST.set(Some(true));
+        let one = texture_at(at(0), &key).unwrap();
+        assert_eq!(in_front(at(0), &key), Some(one), "made: put in front");
+        assert_eq!(texture_at(at(0), &key), Some(one));
+        let mut filled = key;
+        (filled[1], filled[13]) = (7, !7);
+        if std::env::var_os("VICTORY_PLACED_FILLER").is_none_or(|v| v != "1") {
+            assert_eq!(texture_at(at(0), &filled), Some(one), "the filler is no part of a texture");
+        }
+        // Another description at the address is another texture.
+        let mut wider = key;
+        wider[4] = 32;
+        let two = texture_at(at(0), &wider).unwrap();
+        assert!(two != one);
+        assert_eq!((texture_at(at(0), &key), texture_at(at(0), &wider)), (Some(one), Some(two)));
+        // Another thread finds the same ones.
+        let (address, known) = (at(0), one as usize);
+        std::thread::spawn(move || {
+            PLACED_SHARDS_TEST.set(Some(true));
+            assert_eq!(texture_at(address, &key).map(|r| r as usize), Some(known));
+        })
+        .join()
+        .unwrap();
+        // Off: a texture found under the one lock goes into no table in front, and is found as before.
+        PLACED_SHARDS_TEST.set(Some(false));
+        let three = texture_at(at(1), &key).unwrap();
+        assert_eq!(texture_at(at(1), &key), Some(three));
+        assert_eq!(in_front(at(1), &key), None);
+        // Back on: it is put in front when next found under the lock (first lookup of a thread's table
+        // aside, a lookup from a table of the thread's own does not reach there).
+        PLACED_SHARDS_TEST.set(Some(true));
+        assert_eq!(texture_at(at(1), &key), Some(three));
+        PLACED_SHARDS_TEST.set(None);
     }
 
     #[test]
