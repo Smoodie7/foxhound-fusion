@@ -850,6 +850,9 @@ namespace Foxhound
             // the title's own: what reads it on the CPU stops waiting for every flight (from ProjectLeonida/mandy:
             // on a six-core Ryzen 5 7600X, 8 A/B phases, frame median 88.5 -> 73.9 ms).
             "VICTORY_PLACED_TITLE=1",
+            // The copy behind an aliased R9G9B9E5 view goes from texture to texture, not through a buffer (mandy, RTX 4060 Ti:
+            // -2.6 ms a frame; PR #548).
+            "VICTORY_ALIAS_DIRECT=1",
         };
 
         // Switches the launcher's own process may carry (set in Windows) that it hands on: Info() strips every other
@@ -884,7 +887,7 @@ namespace Foxhound
             "VICTORY_PIPELINE_REWAIT", "VICTORY_FACE_SHAPES_WAIT_MS", "VICTORY_PIPELINE_JOURNAL", "VICTORY_BCPACK_NEUTRAL", "VICTORY_D3D12_CHECK",
             "VICTORY_LAUNCHER_DIR",
             "VICTORY_RT_WALKS", "VICTORY_AMBIENT_SHAPE", "VICTORY_STREAMLINE_NO_ROUTE", "VICTORY_DPI_AWARE", "VICTORY_DISPLAY_MODE",
-            "VICTORY_PLACED_TITLE", "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE", "VICTORY_WINDOWS_BAR_MB",
+            "VICTORY_PLACED_TITLE", "VICTORY_ALIAS_DIRECT", "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE", "VICTORY_WINDOWS_BAR_MB",
             "VICTORY_ANISOTROPY", "VICTORY_ANISOTROPY_ALL", "VICTORY_TEXTURE_LOD_BIAS",
             "VICTORY_CHARACTER_WAIT", "VICTORY_WINDOW_BACKOFF",
         };
