@@ -1949,11 +1949,13 @@ const PRELUDES_KEPT: usize = 256;
 // stack (skornuta/victory-memory-stack 57fb136, patches 13 and 17), GPL-3.0. Host lists only here.
 
 /// Whether host lists' command allocators are taken anew now and then
-/// (`VICTORY_ALLOCATOR_TRIM=1`; off by default), and after how many
+/// (on by default; `VICTORY_ALLOCATOR_TRIM=0`: not, as before), and after how many
 /// seconds. A D3D12 command allocator never gives back the memory of the
 /// most its list ever recorded into it: a list that once took a loading
 /// frame's commands keeps that for the run, and upstream 1,600 allocators
-/// (host lists and their preludes) held about 2.3 GB of the PC's memory.
+/// (host lists and their preludes) held about 2.3 GB of the PC's memory;
+/// here some 1,650 were alive in play, with the process at 28 GB committed
+/// and the PC's commit nearly gone (log of 2026-12-03).
 /// With the switch a host list's reset (the moment its allocator holds
 /// nothing that runs) takes a new allocator when the one it has is
 /// `VICTORY_ALLOCATOR_TRIM_S` seconds old (30; 5 to 3600), and the old one
@@ -1961,7 +1963,7 @@ const PRELUDES_KEPT: usize = 256;
 pub(crate) fn allocator_trim() -> Option<u64> {
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
-        std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_some_and(|v| v == "1").then(|| {
+        std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_none_or(|v| v != "0").then(|| {
             std::env::var("VICTORY_ALLOCATOR_TRIM_S")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
@@ -12735,7 +12737,7 @@ impl Meter {
                          of the layer's: copies of title buffers and windows {} MB, texture staging {} MB, \
                          the lists' scratch chunks {} MB ({} MB of them kept spare), their other upload \
                          buffers {} MB, read-back buffers kept {} MB, textures made in the PC's memory \
-                         since the start {} MB; {} host lists and {} preludes alive; {} host copies of title \
+                         since the start {} MB; {} host lists and {} preludes alive ({} of the lists' allocators taken anew since the start, VICTORY_ALLOCATOR_TRIM); {} host copies of title \
                          memory copying {} MB, {} snapshot buffers kept reserving {} MB",
                         mb(committed),
                         mb(in_memory),
@@ -12752,6 +12754,7 @@ impl Meter {
                         mb(in_pc),
                         alive[0],
                         PRELUDES_ALIVE.load(Ordering::Relaxed),
+                        ALLOCATOR_TRIMS[0].load(Ordering::Relaxed),
                         copies[0],
                         mb(copies[1]),
                         copies[2],
