@@ -15095,8 +15095,7 @@ mod refresh_tests {
         let copy = |i: usize| Shadow::unbacked((region + i * PAGE) as u64, unsafe { data.add(i * PAGE) }, PAGE as u64, false);
         let (a, b, c) = (copy(0), copy(1), copy(2));
         let key = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
-        let mut batch = Batch::default();
-        batch.front = true;
+        let mut batch = Batch { front: true, ..Default::default() };
         for s in [&a, &b, &c] {
             let start = s.span().0 as usize;
             batch.ahead.insert(key(s), (start, start + PAGE));
