@@ -576,6 +576,15 @@ extern "system" fn window_proc(
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
+    // A close asked from outside: the launcher's "Quit the game" and "Restart
+    // the game" (`Process.CloseMainWindow`) post WM_CLOSE, not SC_CLOSE. The
+    // title's own procedure did nothing with it, and the launcher ended the
+    // process 2.5 s later: no suspend, and the host pipelines made since the
+    // last timed save were lost.
+    if message == wm::WM_CLOSE {
+        end_title("asked to close", Box::new(|| {}));
+        return 0;
+    }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
     // title then stops (no frames, no input) until a key ends the loop, and

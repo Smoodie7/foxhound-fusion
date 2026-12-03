@@ -2747,6 +2747,8 @@ namespace Foxhound
         }
 
         // Asks the window to close, then ends the process (the title has no way out of its own).
+        // The layer suspends the title (1 s at most) and saves the host pipelines made in the run
+        // (tens of MB) before it ends itself: 2.5 s ended it halfway, and they were lost.
         void EndGame()
         {
             if (menu != null) menu.Hide();
@@ -2754,7 +2756,7 @@ namespace Foxhound
             if (p == null) return;
             try
             {
-                if (!p.HasExited) { p.CloseMainWindow(); if (!p.WaitForExit(2500)) EndProcess(p); p.WaitForExit(5000); }
+                if (!p.HasExited) { p.CloseMainWindow(); if (!p.WaitForExit(15000)) EndProcess(p); p.WaitForExit(5000); }
             }
             catch (Exception) { }
         }
