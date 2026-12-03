@@ -82,6 +82,8 @@ fn build() -> [u8; 32] {
         // executable had cached with the switch unset.
         for name in [
             "VICTORY_WAVE_WIDE",
+            // When the paired form of a wave64 program is tried (after ProjectLeonida/mandy).
+            "VICTORY_PAIRED_LANES",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
