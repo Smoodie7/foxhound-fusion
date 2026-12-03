@@ -705,7 +705,19 @@ pub(crate) fn sync_heaps() {
                             .and_then(|b| b.try_into().ok())
                             .map_or(0, u32::from_le_bytes)
                     };
-                    if !samplers && word(0) == VIEW_TAG {
+                    let tagged = word(0) == VIEW_TAG;
+                    let bucket = if !tagged {
+                        // No view, in a slot that shows none: nothing to make or
+                        // unmake (32,000 of 41,000 a frame on the water, run
+                        // b2-water).
+                        if host.shows_none(index) {
+                            out.nothing += 1;
+                            continue;
+                        }
+                        if samplers { 3 } else { 0 }
+                    } else if samplers {
+                        3
+                    } else {
                         // A draw's own table: the draw makes what it
                         // reads of it (`draw.rs` `tables`).
                         if host.copied_tabled(index, frame) {
@@ -716,28 +728,15 @@ pub(crate) fn sync_heaps() {
                         // slot from this anyway, they wait for a draw
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                        let kind = word(2) >> KIND_SHIFT;
+                        if matches!(kind, CONSTANT | PLACED) && host.copied_waits() {
                             out.wait.push(index);
                             continue;
                         }
-                    }
-                    // No view, in a slot that shows none: nothing to make or
-                    // unmake (32,000 of 41,000 a frame on the water, run
-                    // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
-                        out.nothing += 1;
-                        continue;
-                    }
+                        if kind == 0 { 1 } else { 2 }
+                    };
                     out.make.push(index);
-                    out.kinds[if samplers {
-                        3
-                    } else if word(0) != VIEW_TAG {
-                        0
-                    } else if word(2) >> KIND_SHIFT == 0 {
-                        1
-                    } else {
-                        2
-                    }] += 1;
+                    out.kinds[bucket] += 1;
                 }
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
