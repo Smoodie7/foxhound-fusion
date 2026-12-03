@@ -565,13 +565,18 @@ pub(crate) fn refresh() {
             let under = WINDOW[2].swap(0, Ordering::Relaxed);
             WINDOW[0].store(now, Ordering::Relaxed);
             let (seen, under) = (seen / 1000, under / 1000);
+            // This process's share, so that a log of a long session shows
+            // whether the PC filled up with our memory or another program's.
+            let (working, private) = process_memory();
             tracing::info!(
                 "host memory pressure in the last {seen} s: {under} s (physical free {} MB of {} MB, commit left {} MB of {} MB; \
-                 VICTORY_PRESSURE_RELATIVE={})",
+                 this process: {} MB committed, {} MB in physical memory; VICTORY_PRESSURE_RELATIVE={})",
                 physical >> 20,
                 status.ullTotalPhys >> 20,
                 commit >> 20,
                 status.ullTotalPageFile >> 20,
+                private >> 20,
+                working >> 20,
                 u8::from(pressure_relative()),
             );
         }
@@ -635,6 +640,18 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     } else {
         bytes
     }
+}
+
+/// This process's memory in bytes: in physical memory now, and committed.
+fn process_memory() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } == 0 {
+        return (0, 0);
+    }
+    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
 #[cfg(test)]
