@@ -43,6 +43,10 @@ a truer picture, a few memory and CPU-time changes, and the foxhound pull reques
 | #531 (BrenoMazini) | Quit and Restart from the launcher end the title cleanly, so the pipelines made in the run are saved |
 | #460 (kwaadrat), #533-#538 (avt0m4t48) | The submitting thread: no second write-guard pass when the first already ran; descriptor syncs and heap binds with fewer allocations, copies and shared counters |
 | #435 (Pototoooo) | Repeating DLSS/FSR and Streamline warnings are rate-limited (tens of thousands of identical lines in a long session) |
+| #521 (voiceovarian1-max) | Shader writes into write-combined copies of 64 KB and up stay on the card (launcher `VICTORY_WC_NO_BACK_MIN_KB=64`, was 1024): a character's clothes no longer flicker dark or bright in single frames |
+| #543 (voiceovarian1-max, from mandy) | Shader translation: a console wave64 program every other form refuses runs in the paired form on 32-lane cards (one host thread per two console lanes, no group barriers), tried before the wave-wide form (`VICTORY_PAIRED_LANES`; `0`: never). Programs whose own shared memory passes the host's 32 KiB still cannot run |
+| #546, #547, #548 (voiceovarian1-max, from mandy) | Placed textures found again under shared locks (`VICTORY_PLACED_SHARDS`); upload and shared buffers up to 4 MiB placed in 64 MiB blocks made once instead of one allocation each (`VICTORY_SMALL_BUFFER_POOL`; mandy: 1.5 ms a frame); aliased R9G9B9E5 views copied texture to texture (launcher `VICTORY_ALIAS_DIRECT=1`; mandy: 2.6 ms) |
+| #551, #552, #553, #554 (voiceovarian1-max, from mandy) | Host copies: quick window finds (launcher `VICTORY_QUICK_FIND_WINDOWS=1`), pages written again go up as the 4 KiB that changed (`VICTORY_TAKE_BLOCKS`), write-combined parts of mixed copies stay on the card; a title write forgets only the refreshed copies it touches (launcher `VICTORY_COPY_SCOPED=1`) and a landing of bytes title memory already holds is skipped; indirect batches kept open past heap-reading programs whose stores are declared (launcher `VICTORY_INDIRECT_BATCH=4`); texture copy-back as the list closes, partly mapped textures read again the next frame after a write (not every 30th), dynamic slots kept once per list, table entries done once per list epoch. mandy measured 1 to 2.4 ms a frame for each |
 
 ### Taken from Darner and ProjectLeonida/mandy
 
@@ -51,6 +55,11 @@ a truer picture, a few memory and CPU-time changes, and the foxhound pull reques
 | Darner and mandy (`HDR_CLAMP`, on in both) | The colours pixel programs write are held to the console's HDR range and a NaN becomes 0 (`VICTORY_HDR_CLAMP=0`: as before): a colour past 65504 became an infinity in a 16-bit target and spread as black blobs through the tonemap, bloom and DLSS history |
 | Darner (`UPLOAD_GUARD`, on there) | An upload of a texture from title memory submitted after another list wrote that texture on the card is left out: it laid noise over a character's baked make-up for a whole scene (`VICTORY_UPLOAD_GUARD=0`: as before) |
 | TrustNo1 (`ALLOCATOR_TRIM`) | The host lists' command allocators are taken anew every 30 s at a reset, so the memory of a loading frame's commands goes back to the PC instead of staying with its list for the session (`VICTORY_ALLOCATOR_TRIM=0`: as before); counted in the minute's memory line |
+
+Looked at in the 0.8.4 round and left out: #544 and #550 (remaps and physical page sections from mandy: the log of
+a long session shows no time waiting for remaps with `VICTORY_SOFT_VIEWS=copies`), #549 (its reflection and particle bounds
+need title profile roles the profile does not have yet), #555 (mandy's launcher values, tuned for other cards) and #556
+(texture block repacking, off by default and measured on a 12 GB card).
 
 Already in foxhound 0.8.3, so taken from there and not carried over again: #404, #291 (parts 2 and 3; part 1 left
 out by foxhound on purpose), #296, #287, #276 (leixner), the preludes recorded on a thread of their own

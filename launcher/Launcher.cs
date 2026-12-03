@@ -815,7 +815,7 @@ namespace Foxhound
         static readonly string[] Base = {
             "VICTORY_THIN=1", "VICTORY_JOIN_PARTS=8", "VICTORY_RELAY=2", "VICTORY_RELAY_COPY=1", "VICTORY_WIDE_BACK=1",
             "VICTORY_CARD_REHASH_RUNS=1", "VICTORY_JOIN_COPIES=1", "VICTORY_CARD_STEPS=2", "VICTORY_CARD_AWAKE=1",
-            "VICTORY_CARD_BUFFERS_MIN_KB=64", "VICTORY_INDIRECT_WINDOW=1", "VICTORY_INDIRECT_BATCH=2", "VICTORY_UPLOAD_AHEAD=1",
+            "VICTORY_CARD_BUFFERS_MIN_KB=64", "VICTORY_INDIRECT_WINDOW=1", "VICTORY_INDIRECT_BATCH=4", "VICTORY_UPLOAD_AHEAD=1",
             "VICTORY_SHOW_AFTER=1", "VICTORY_MAP_THREADS=1", "VICTORY_WC_NO_BACK=1", "VICTORY_WC_NO_BACK_MIN_KB=64",
             "VICTORY_SOFT_VIEWS=copies", "VICTORY_TEXTURE_POOL=1", "VICTORY_RIPE_BLOCKS=0", "VICTORY_TEXTURE_NO_WAIT=1",
             "VICTORY_TEXTURE_CATCHUP=0", "VICTORY_LEVELS_ON_DEMAND=0", "VICTORY_PRELUDE_UPLOADS=1",
@@ -859,6 +859,9 @@ namespace Foxhound
             // A thread remembers what its asks for memory outside buffers found while the tables are unchanged (mandy:
             // frame -0.9 to -2.4 ms; PR #551, with its 4 KiB takes and write-combined parts left on the card, on in the code).
             "VICTORY_QUICK_FIND_WINDOWS=1",
+            // (INDIRECT_BATCH=4 above, not 2: a batch of indirect records stays open past programs that pick buffer views
+            // by index when every store goes through views they declare; mandy, RTX 4060 Ti: 928 -> 186 batch passes a
+            // frame, median -2.1 ms; PR #553.)
         };
 
         // Switches the launcher's own process may carry (set in Windows) that it hands on: Info() strips every other
@@ -893,7 +896,8 @@ namespace Foxhound
             "VICTORY_PIPELINE_REWAIT", "VICTORY_FACE_SHAPES_WAIT_MS", "VICTORY_PIPELINE_JOURNAL", "VICTORY_BCPACK_NEUTRAL", "VICTORY_D3D12_CHECK",
             "VICTORY_LAUNCHER_DIR",
             "VICTORY_RT_WALKS", "VICTORY_AMBIENT_SHAPE", "VICTORY_STREAMLINE_NO_ROUTE", "VICTORY_DPI_AWARE", "VICTORY_DISPLAY_MODE",
-            "VICTORY_PLACED_TITLE", "VICTORY_ALIAS_DIRECT", "VICTORY_COPY_SCOPED", "VICTORY_LAND_SAME", "VICTORY_QUICK_FIND_WINDOWS", "VICTORY_TAKE_BLOCKS", "VICTORY_WC_SUBRANGE_NO_BACK", "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE", "VICTORY_WINDOWS_BAR_MB",
+            "VICTORY_PLACED_TITLE", "VICTORY_ALIAS_DIRECT", "VICTORY_COPY_SCOPED", "VICTORY_LAND_SAME", "VICTORY_QUICK_FIND_WINDOWS", "VICTORY_TAKE_BLOCKS", "VICTORY_WC_SUBRANGE_NO_BACK", "VICTORY_BATCH_HEAP_READS",
+            "VICTORY_COPY_BACK", "VICTORY_PARTIAL_WRITTEN", "VICTORY_KEEP_BY_LIST", "VICTORY_ENTRY_ONCE", "VICTORY_SMALL_BUFFER_POOL", "VICTORY_PLACED_SHARDS", "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE", "VICTORY_WINDOWS_BAR_MB",
             "VICTORY_ANISOTROPY", "VICTORY_ANISOTROPY_ALL", "VICTORY_TEXTURE_LOD_BIAS",
             "VICTORY_CHARACTER_WAIT", "VICTORY_WINDOW_BACKOFF",
         };
