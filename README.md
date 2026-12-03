@@ -33,6 +33,23 @@ a truer picture, a few memory and CPU-time changes, and the foxhound pull reques
 | #323 (Kajcsi) | The texture sweep's look cut short after 3 ms (`VICTORY_TEXTURE_SWEEP_MS`; 0: no limit), going on from there at the next look |
 | #389 (johnbernathal8) | The light and reflection stand-ins read the reflection miss program's receiver depth as the linear depth it is, and the diffuse resolve's depth through its own camera's projection |
 | #477 (Pipodi) | Indirect dispatches of more than 65,535 groups run whole on NVIDIA cards too, as on AMD: no junk blocks or blue band along the bottom of a 2560x1440 scene (native 1440p, DLAA, FSR at full scale). `VICTORY_INDIRECT_WIDE=0`: as before |
+| #457 (kwaadrat) | A write guard set while a fault opens the same block without its lock no longer leaves the block read-only with nothing to reopen it, which ended the game at the title's next write there |
+| #511 (Tristan1019-user) | Writes queued behind the card are not landed on a removed device (an all-ones fence answer) |
+| #488 (Koaio) | A refused CPU-visible buffer holds back only buffers that large, for 500 ms of its own: one refused 64 MB buffer used to hold back every size for a minute, until a prelude failed (0x8007000E) and the game ended. And mandy's small placed copies taken as the title's (`VICTORY_PLACED_TITLE=1` in the launcher; mandy measured a frame median of 88.5 to 73.9 ms) |
+| #502, #499, #510 (Tristan1019-user) | Host texture pools: the spare limit of a pressure sweep holds between sweeps; a policy refusal is not taken for an allocation failure (no 500 ms back-off of a required upload); reserved ranges are not counted as room |
+| #500, #504, #508 (Tristan1019-user) | A partial texture upload forgets the whole-texture fingerprint (from Darner); a descriptor across a watch-page boundary is mirrored; resolves clip to the selected level's extents |
+| #505, #506 (Tristan1019-user) | Shader translation: FP32 division keeps subnormal operands and signed zero; split wave64 DPP row masks use the guest row |
+| #525 (BrenoMazini) | A decoration bake no longer uploads every texture slot due before it runs (154-430 ms spikes in light scenes; its own sources are still brought up to date). `VICTORY_BAKE_PASS_MS=all`: as before |
+| #531 (BrenoMazini) | Quit and Restart from the launcher end the title cleanly, so the pipelines made in the run are saved |
+| #460 (kwaadrat), #533-#538 (avt0m4t48) | The submitting thread: no second write-guard pass when the first already ran; descriptor syncs and heap binds with fewer allocations, copies and shared counters |
+| #435 (Pototoooo) | Repeating DLSS/FSR and Streamline warnings are rate-limited (tens of thousands of identical lines in a long session) |
+
+### Taken from Darner and ProjectLeonida/mandy
+
+| From | What it does |
+| --- | --- |
+| Darner and mandy (`HDR_CLAMP`, on in both) | The colours pixel programs write are held to the console's HDR range and a NaN becomes 0 (`VICTORY_HDR_CLAMP=0`: as before): a colour past 65504 became an infinity in a 16-bit target and spread as black blobs through the tonemap, bloom and DLSS history |
+| Darner (`UPLOAD_GUARD`, on there) | An upload of a texture from title memory submitted after another list wrote that texture on the card is left out: it laid noise over a character's baked make-up for a whole scene (`VICTORY_UPLOAD_GUARD=0`: as before) |
 
 Already in foxhound 0.8.3, so taken from there and not carried over again: #404, #291 (parts 2 and 3; part 1 left
 out by foxhound on purpose), #296, #287, #276 (leixner), the preludes recorded on a thread of their own
