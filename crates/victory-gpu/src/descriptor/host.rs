@@ -5695,7 +5695,13 @@ impl HostHeap {
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         while waiting.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
-            out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
+            if let Some((_, mut slots)) = waiting.pop_front() {
+                if out.is_empty() {
+                    out = slots;
+                } else {
+                    out.append(&mut slots);
+                }
+            }
         }
         drop(waiting);
         out.sort_unstable();
