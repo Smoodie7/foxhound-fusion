@@ -429,7 +429,9 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            if allow_grow() {
+            // (Not ahead of need with the card's memory past its budget: the
+            // card's texture blocks, `block_size` 0, are the ones it counts.)
+            if allow_grow() && !(self.block_size == 0 && crate::resource::over_budget()) {
                 let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(block_size)).count();
                 if empty < ripe.ahead
                     && let Some(memory) = self.grow(now, &mut make)
@@ -1021,6 +1023,9 @@ unsafe fn texture_in_with(
         {
             tracing::warn!(error = %e, pc, "a block of texture memory is not resident");
             return None;
+        }
+        if heap.is_some() && !pc {
+            crate::resource::CARD_GROWN.fetch_add(block_size, Ordering::Relaxed);
         }
         heap
     })?;

@@ -414,10 +414,29 @@ unsafe fn apply_display(hwnd: HWND, front: bool) {
             (c.right, c.bottom)
         });
         let to = placement(&monitor, client);
-        wm::SetWindowPos(hwnd, std::ptr::null_mut(), to.left, to.top, to.right - to.left, to.bottom - to.top, wm::SWP_FRAMECHANGED);
+        let placed = wm::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            to.left,
+            to.top,
+            to.right - to.left,
+            to.bottom - to.top,
+            wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
+        );
         if front {
             wm::SetForegroundWindow(hwnd);
         }
+        // The window's size as it ends up (the swap chain's buffers keep the picture's size;
+        // the system scales them to it).
+        let mut c: RECT = std::mem::zeroed();
+        wm::GetClientRect(hwnd, &mut c);
+        tracing::info!(
+            display = if client.is_none() { "fullscreen" } else { "borderless" },
+            placed = placed != 0,
+            window = ?(c.right - c.left, c.bottom - c.top),
+            monitor = ?(monitor.right - monitor.left, monitor.bottom - monitor.top),
+            "the title's window was styled for the display choice"
+        );
     }
 }
 
@@ -707,8 +726,11 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     }
 }
 
-/// With `VICTORY_DPI_AWARE=1` (off by default): this process is made per-monitor
-/// DPI aware (v2) before it makes any window or asks about a monitor.
+/// With `VICTORY_DPI_AWARE=1`, and by default with the fullscreen display
+/// (`VICTORY_DISPLAY=fullscreen`, the launcher's default; `VICTORY_DPI_AWARE=0`:
+/// never): this process is made per-monitor DPI aware (v2) before it makes any
+/// window or asks about a monitor. Not by default for the windowed displays,
+/// whose windows would look smaller on a scaled desktop than before.
 ///
 /// Without it Windows scales the whole process on a desktop scaled above 100 %:
 /// the title's window, its swap chain and every size the process is told are
@@ -731,7 +753,13 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
 /// Asked through `GetProcAddress`: Windows 10 before 1703 has no such call,
 /// and then nothing changes.
 pub fn dpi_aware() {
-    if std::env::var_os("VICTORY_DPI_AWARE").is_none_or(|v| v != "1") {
+    let asked = std::env::var("VICTORY_DPI_AWARE").ok();
+    let on = match asked.as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => std::env::var("VICTORY_DISPLAY").is_ok_and(|v| v.trim() == "fullscreen"),
+    };
+    if !on {
         return;
     }
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -755,9 +783,9 @@ pub fn dpi_aware() {
         }
     };
     if done {
-        tracing::info!("the process is per-monitor DPI aware (VICTORY_DPI_AWARE=1): sizes are the screen's own pixels");
+        tracing::info!(asked = ?asked, "the process is per-monitor DPI aware: sizes are the screen's own pixels (VICTORY_DPI_AWARE=0: scaled, as before)");
     } else {
-        tracing::warn!("VICTORY_DPI_AWARE=1: Windows did not make the process DPI aware (too old, or already set); sizes stay scaled");
+        tracing::warn!(asked = ?asked, "Windows did not make the process DPI aware (too old, or already set); sizes stay scaled");
     }
 }
 

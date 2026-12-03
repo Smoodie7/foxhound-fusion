@@ -164,6 +164,21 @@ fn fill() {
             let dropped: Vec<_> = if target < pool.len() { pool.drain(target..).collect() } else { Vec::new() };
             let len = pool.len();
             drop(pool);
+            // Said: 0.8.3 trimmed the store without a word (counted; the first eight
+            // trims, then at powers of two).
+            if !dropped.is_empty() {
+                static TRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = TRIMS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::info!(
+                        trims = n,
+                        let_go = dropped.len(),
+                        kept = len,
+                        critical,
+                        "buffers made ahead let go: commit close to running out (VICTORY_AHEAD_PRESSURE=0: kept)"
+                    );
+                }
+            }
             drop(dropped);
             len
         };
