@@ -155,7 +155,7 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 #[cfg(windows)]
 pub use shadow::{
     card_may_have_written, gpu_readonly_noted, title_memory_gpu_readonly, title_memory_gpu_writable,
-    title_memory_write_combined,
+    title_memory_is_write_combined, title_memory_write_combined,
 };
 #[cfg(windows)]
 pub use shadow::reserve_watched;

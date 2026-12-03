@@ -856,6 +856,9 @@ namespace Foxhound
             // A title copy or placed write in a submission's steps forgets only the copies refreshed ahead that it touches,
             // not all of them (mandy, RX 6800: frame -2.2 ms median; PR #552).
             "VICTORY_COPY_SCOPED=1",
+            // A thread remembers what its asks for memory outside buffers found while the tables are unchanged (mandy:
+            // frame -0.9 to -2.4 ms; PR #551, with its 4 KiB takes and write-combined parts left on the card, on in the code).
+            "VICTORY_QUICK_FIND_WINDOWS=1",
         };
 
         // Switches the launcher's own process may carry (set in Windows) that it hands on: Info() strips every other
@@ -890,7 +893,7 @@ namespace Foxhound
             "VICTORY_PIPELINE_REWAIT", "VICTORY_FACE_SHAPES_WAIT_MS", "VICTORY_PIPELINE_JOURNAL", "VICTORY_BCPACK_NEUTRAL", "VICTORY_D3D12_CHECK",
             "VICTORY_LAUNCHER_DIR",
             "VICTORY_RT_WALKS", "VICTORY_AMBIENT_SHAPE", "VICTORY_STREAMLINE_NO_ROUTE", "VICTORY_DPI_AWARE", "VICTORY_DISPLAY_MODE",
-            "VICTORY_PLACED_TITLE", "VICTORY_ALIAS_DIRECT", "VICTORY_COPY_SCOPED", "VICTORY_LAND_SAME", "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE", "VICTORY_WINDOWS_BAR_MB",
+            "VICTORY_PLACED_TITLE", "VICTORY_ALIAS_DIRECT", "VICTORY_COPY_SCOPED", "VICTORY_LAND_SAME", "VICTORY_QUICK_FIND_WINDOWS", "VICTORY_TAKE_BLOCKS", "VICTORY_WC_SUBRANGE_NO_BACK", "VICTORY_MFG_UNLOCKER", "VICTORY_AMBIENT_ONCE", "VICTORY_WINDOWS_BAR_MB",
             "VICTORY_ANISOTROPY", "VICTORY_ANISOTROPY_ALL", "VICTORY_TEXTURE_LOD_BIAS",
             "VICTORY_CHARACTER_WAIT", "VICTORY_WINDOW_BACKOFF",
         };

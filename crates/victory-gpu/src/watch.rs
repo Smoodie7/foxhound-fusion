@@ -4173,7 +4173,14 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    crate::shadow::write_combined_freed(at, len);
+    // (With no length, the allocation's span while write-combined parts are
+    // noted: the parts of a split reservation lie in it, `VICTORY_WC_SUBRANGE_NO_BACK`.)
+    let wc_len = if len == 0 && at != 0 && crate::shadow::has_write_combined() {
+        allocation_end(at, at).saturating_sub(at)
+    } else {
+        len
+    };
+    crate::shadow::write_combined_freed(at, wc_len);
     // (`VICTORY_STREAM_BOUND`: textures whose memory went end no stream; a
     // whole allocation, no length, to the end found before it goes.)
     if crate::shadow::stream_bound() {

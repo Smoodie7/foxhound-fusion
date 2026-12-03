@@ -15418,6 +15418,12 @@ mod refresh_tests {
         if std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0") {
             assert_eq!(again, []);
             assert_eq!(written, [(2 * PAGE + 128, 2 * PAGE + 132), (2 * PAGE + 136, 2 * PAGE + 144)]);
+        } else if crate::toggled!("VICTORY_TAKE_BLOCKS") {
+            // After ProjectLeonida/mandy's version of this test (6d0ba44f0): the page the landing
+            // took is no longer reported whole: it went up as the 4 KiB pieces that differed, so
+            // nothing is left dirty for it. The volatile writes are the next page.
+            assert_eq!(again, []);
+            assert_eq!(written, [(2 * PAGE, 2 * PAGE + 4096)]);
         } else {
             assert_eq!(again, [(PAGE, 2 * PAGE)]);
             assert_eq!(written, [(2 * PAGE, 3 * PAGE)]);

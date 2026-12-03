@@ -84,6 +84,9 @@ $settings = @{
     # A title copy or placed write in a submission's steps forgets only the copies refreshed ahead that it touches
     # (host.rs, title_written_at), not all of them. After mandy: RX 6800, frame -2.2 ms (+-1.0) median. '0' in -More: all.
     VICTORY_COPY_SCOPED = '1'
+    # A thread also remembers what its asks for memory outside buffers found, while the buffers' and windows' tables
+    # are unchanged (shadow.rs, quick_windows; after mandy d27ba8b68: frame -0.9 to -2.4 ms). '0' in -More: off.
+    VICTORY_QUICK_FIND_WINDOWS = '1'
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }

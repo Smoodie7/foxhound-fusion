@@ -289,7 +289,12 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one. Its GPU
             // protection is noted all the same: the parts of one reservation
-            // may differ in it.
+            // may differ in it. So is write-combining
+            // (`VICTORY_WC_SUBRANGE_NO_BACK`, after ProjectLeonida/mandy
+            // f85d1790a, hardly-relevant).
+            if !base.is_null() && asked & 0x400 != 0 {
+                victory_gpu::title_memory_write_combined(base as usize, size);
+            }
             if !base.is_null() && victory_gpu::gpu_readonly_noted() {
                 note_gpu_protection(base as usize, size, asked);
             }
@@ -4691,5 +4696,40 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    /// Parts of a split reservation say they are write-combined, and the
+    /// release of the whole allocation forgets all of them
+    /// (`VICTORY_WC_SUBRANGE_NO_BACK`; after ProjectLeonida/mandy f85d1790a,
+    /// hardly-relevant).
+    #[test]
+    fn placeholder_replace_registers_write_combined() {
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS | ADDRESS_32BIT,
+            PAGE_NOACCESS,
+        );
+        assert!(!base.is_null());
+        let at = |page: usize| base.wrapping_byte_add(page * PAGE);
+        // 0: cached, 1: write-combined, 2: write-combined, 3: cached.
+        let protects = [0x1004u32, 0x8404, 0x2404, 0x2004];
+        for (page, protect) in protects.iter().enumerate() {
+            let p = XMemVirtualAlloc(
+                at(page),
+                PAGE,
+                MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | PAGES_64K,
+                GRAPHICS | ADDRESS_32BIT,
+                *protect,
+            );
+            assert_eq!(p, at(page));
+        }
+        let wc: Vec<bool> = (0..4).map(|page| victory_gpu::title_memory_is_write_combined(at(page) as usize, PAGE)).collect();
+        assert_eq!(wc, vec![false, true, true, false]);
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
+        for page in 0..4 {
+            assert!(!victory_gpu::title_memory_is_write_combined(at(page) as usize, PAGE), "cleared on page {page}");
+        }
     }
 }

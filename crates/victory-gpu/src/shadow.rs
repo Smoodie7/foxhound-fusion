@@ -3321,6 +3321,25 @@ fn land_echo() -> bool {
     crate::toggled!("VICTORY_LAND_ECHO")
 }
 
+/// Whether every page a copy in the card's memory held before and that is
+/// written since is looked at 4 KiB at a time as [`land_echo`] looks at the
+/// pages a landing wrote, and only the 4 KiB that changed go up (on by
+/// default; `VICTORY_TAKE_BLOCKS=0`: the page goes up whole; `VICTORY_AB` can
+/// name it).
+///
+/// Why: standing, the pages of such copies that the title wrote were 26 MB
+/// a frame and the dwords it changed in them 3 MB; sent whole they were 27 MB
+/// a frame over the bus, 3.1 to 3.9 ms of the card with their hash passes.
+/// Sending only the dwords made 280,000 ranges a frame, which cost the
+/// submitting thread 5 ms; blocks of 4 KiB are few ranges: 10 MB sent a frame,
+/// and the frame's median -1.69 ms in mandy's runs.
+///
+/// After ProjectLeonida/mandy 6d0ba44f0 and d920d850d (NotRexed),
+/// LEONIDA_TAKE_BLOCKS.
+fn take_blocks() -> bool {
+    crate::toggled!("VICTORY_TAKE_BLOCKS")
+}
+
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -3328,6 +3347,13 @@ pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Title memory the title asked for write-combined (the console's 0x400
 /// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
 static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+/// Whether [`WRITE_COMBINED`] ever held anything (looked at before its lock).
+static ANY_WRITE_COMBINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any title memory was ever noted write-combined.
+pub(crate) fn has_write_combined() -> bool {
+    ANY_WRITE_COMBINED.load(Ordering::Relaxed)
+}
 
 /// The title asked for `[at, at + len)` write-combined: its CPU writes the
 /// memory and does not read it (reads of such memory are uncached on the
@@ -3338,6 +3364,9 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
     }
     let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
     all.push((at as u64, (at + len) as u64));
+    // (Sorted by start: [`merge_clipped_parts`] reads it in order.)
+    all.sort_unstable();
+    ANY_WRITE_COMBINED.store(true, Ordering::Relaxed);
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
@@ -3360,6 +3389,117 @@ fn is_write_combined(start: u64, len: u64) -> bool {
     let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
     all.iter()
         .any(|&(from, to)| from <= start && start + len <= to)
+}
+
+/// Whether write-combined sub-ranges inside mixed copies in the card's
+/// memory (such as the 47 MiB `0x2404` part of the 32-bit graphics heap) are
+/// subtracted from what shaders are declared to write, so that it is not
+/// compared, fetched or merged into title memory (`VICTORY_WC_SUBRANGE_NO_BACK`,
+/// on; `0` turns it off, and so does `VICTORY_WC_NO_BACK=0`). Only for copies
+/// of [`wc_no_back_min`] bytes or more, and regions of that size or more.
+/// [`wc_no_back`] does the same for a copy that lies wholly in write-combined
+/// memory.
+///
+/// mandy measured it standing, by turns of 4 s (55 phases): the card busy
+/// -0.99 +-0.40 ms a frame, the submitting thread -0.99 +-0.40, the frame's
+/// median -0.68 +-0.61 ms.
+///
+/// After ProjectLeonida/mandy f85d1790a (hardly-relevant),
+/// LEONIDA_WC_SUBRANGE_NO_BACK.
+fn wc_subrange_no_back() -> bool {
+    static EXPLICIT_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let explicit_off = *EXPLICIT_OFF.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "0"));
+    wc_subrange_enabled(explicit_off, crate::toggled!("VICTORY_WC_SUBRANGE_NO_BACK"))
+}
+
+/// Pure policy of [`wc_subrange_no_back`]: an explicit `VICTORY_WC_NO_BACK=0`
+/// turns the sub-range exclusion off too.
+fn wc_subrange_enabled(wc_explicit_off: bool, subrange_on: bool) -> bool {
+    subrange_on && !wc_explicit_off
+}
+
+/// Whether `[at, at + len)` is non-empty and lies inside a write-combined region.
+pub fn title_memory_is_write_combined(at: usize, len: usize) -> bool {
+    len != 0 && is_write_combined(at as u64, len as u64)
+}
+
+/// Write-combined classification of a copy's span (`[start, start + len)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WcKind {
+    None,
+    Whole,
+    Partial,
+}
+
+/// Classifies `[start, start + len)` against [`WRITE_COMBINED`] in one sorted
+/// pass: `Whole` if one registered region covers the whole span, `Partial` if
+/// at least one region of `min_region_bytes` or more overlaps part of it,
+/// otherwise `None`.
+fn classify_write_combined(start: u64, len: u64, min_region_bytes: u64) -> WcKind {
+    if !ANY_WRITE_COMBINED.load(Ordering::Relaxed) || len == 0 {
+        return WcKind::None;
+    }
+    let end = start.saturating_add(len);
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    let mut partial = false;
+    for &(from, to) in &*all {
+        if from >= end {
+            break;
+        }
+        if from <= start && end <= to {
+            return WcKind::Whole;
+        }
+        if to > start && to.saturating_sub(from) >= min_region_bytes {
+            partial = true;
+        }
+    }
+    if partial { WcKind::Partial } else { WcKind::None }
+}
+
+/// Clips the sorted regions `all` (of at least `min_region_bytes`) to
+/// `[start, end)` and merges overlapping or adjacent ones: sorted, disjoint.
+fn merge_clipped_parts(all: &[(u64, u64)], start: u64, end: u64, min_region_bytes: u64) -> Vec<(u64, u64)> {
+    let mut parts: Vec<(u64, u64)> = Vec::new();
+    if start >= end {
+        return parts;
+    }
+    for &(from, to) in all {
+        if from >= end {
+            break;
+        }
+        if to <= start || to.saturating_sub(from) < min_region_bytes {
+            continue;
+        }
+        let clipped = (from.max(start), to.min(end));
+        match parts.last_mut() {
+            Some(prev) if clipped.0 <= prev.1 => prev.1 = prev.1.max(clipped.1),
+            _ => parts.push(clipped),
+        }
+    }
+    parts
+}
+
+/// `segments` (sorted, disjoint) without the parts that lie in write-combined
+/// regions of `min_region_bytes` or more, and the bytes taken out.
+fn without_write_combined(segments: &[(u64, u64)], min_region_bytes: u64) -> (Vec<(u64, u64)>, u64) {
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    let mut kept = Vec::with_capacity(segments.len() + 1);
+    let mut left = 0;
+    for &(start, end) in segments {
+        let wc = merge_clipped_parts(&all, start, end, min_region_bytes);
+        let mut at = start;
+        for (from, to) in wc {
+            left += to - from;
+            if from > at {
+                kept.push((at, from));
+            }
+            at = at.max(to);
+        }
+        if at < end {
+            kept.push((at, end));
+        }
+    }
+    (kept, left)
 }
 
 /// Whether what shaders write into copies in the card's memory of
@@ -4624,7 +4764,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -4632,13 +4772,40 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
+        assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
+
+    /// With every page looked at ([`super::take_blocks`]), only the 4 KiB the
+    /// title changed go up, landing or not.
+    /// (After ProjectLeonida/mandy 6d0ba44f0, NotRexed.)
+    #[test]
+    fn only_the_blocks_the_title_changed_go_up() {
+        const PAGES: usize = 6;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        // SAFETY (both): in `room`.
+        unsafe {
+            ((title + KERNEL_PAGE + 100) as *mut u8).write_volatile(9);
+            ((title + 4 * KERNEL_PAGE + 4095) as *mut u8).write_volatile(9);
+        }
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
+        assert_eq!(super::joined(dirty), [part(1, 2), part(4, 5)]);
+        assert_eq!((side[KERNEL_PAGE + 100], side[4 * KERNEL_PAGE + 4095]), (9, 9));
+        // Nothing changed since: nothing goes up.
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -5004,7 +5171,7 @@ pub(crate) fn let_go_idle() {
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = loose_taking();
         if map.is_empty() {
             return;
         }
@@ -5312,28 +5479,50 @@ impl Shadow {
     /// so do copies in place and those whose writes stay on the card, which
     /// keep nothing to compare.)
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        // Only copies in the card's memory with a twin to compare against: the
-        // compare after the submission is the only place the guard looks. A
-        // copy in PC memory is handed back by pieces nothing compares, so a
-        // write the skip left out there would never be seen.
-        if !gpu_ro_skip_now()
-            || self.place.is_some()
-            || self.writes_stay_on_card()
-            || self.card.is_none()
-            || !self.card_has_before()
-        {
+        if self.place.is_some() || self.writes_stay_on_card() {
+            return self.gpu_writes(list, address, len);
+        }
+        // The read-only skip only for copies in the card's memory with a twin
+        // to compare against: the compare after the submission is the only
+        // place the guard looks. A copy in PC memory is handed back by pieces
+        // nothing compares, so a write the skip left out there would never be
+        // seen.
+        let ro_on = gpu_ro_skip_now() && self.card.is_some() && self.card_has_before();
+        // A mixed copy (`wc` 3) with write-combined parts: those leave too
+        // (`VICTORY_WC_SUBRANGE_NO_BACK`, after ProjectLeonida/mandy
+        // f85d1790a, hardly-relevant).
+        let wc_min = wc_no_back_min();
+        let wc_on = self.card.is_some()
+            && self.len >= wc_min
+            && has_write_combined()
+            && wc_subrange_no_back()
+            && self.wc_kind(wc_min, false) == WcKind::Partial;
+        if !ro_on && !wc_on {
             return self.gpu_writes(list, address, len);
         }
         let len = len.min(self.left(address));
-        let Some(parts) = gpu_writable_parts(address, len) else {
-            return self.gpu_writes(list, address, len);
-        };
-        // `VICTORY_GPU_RO_GUARD`: one such range in 64 whole, for the compare.
-        if guard_keeps_whole() {
+        // The read-only parts first, so that those that are write-combined
+        // too are counted once.
+        let parts = if ro_on { gpu_writable_parts(address, len) } else { None };
+        if parts.is_none() && !wc_on || len == 0 {
             return self.gpu_writes(list, address, len);
         }
+        // `VICTORY_GPU_RO_GUARD`: one such range in 64 whole, for the compare.
+        if parts.is_some() && guard_keeps_whole() {
+            return self.gpu_writes(list, address, len);
+        }
+        let mut parts = parts.unwrap_or_else(|| vec![(address, address + len)]);
         let kept: u64 = parts.iter().map(|&(a, b)| b - a).sum();
-        GPU_RO_LEFT.fetch_add(len - kept, Ordering::Relaxed);
+        if kept != len {
+            GPU_RO_LEFT.fetch_add(len - kept, Ordering::Relaxed);
+        }
+        if wc_on {
+            let (rest, left) = without_write_combined(&parts, wc_min);
+            if left != 0 {
+                WC_LEFT.fetch_add(left, Ordering::Relaxed);
+            }
+            parts = rest;
+        }
         for (a, b) in parts {
             self.gpu_writes(list, a, b - a);
         }
@@ -5342,21 +5531,33 @@ impl Shadow {
     /// Whether all of the copy's title memory was asked for write-combined
     /// ([`title_memory_write_combined`]); found once.
     fn write_combined(&self) -> bool {
-        // 0 unknown, 1 no, 2 yes.
+        self.wc_kind(wc_no_back_min(), true) == WcKind::Whole
+    }
+
+    /// Write-combined classification of the copy's title memory, found once
+    /// (`wc`: 0 not known yet, 1 none, 2 whole copy, 3 partial: a mixed copy
+    /// with regions of `wc_min` bytes or more, [`wc_subrange_no_back`]).
+    fn wc_kind(&self, wc_min: u64, log_whole: bool) -> WcKind {
         match self.wc.load(Ordering::Relaxed) {
-            1 => false,
-            2 => true,
+            1 => WcKind::None,
+            2 => WcKind::Whole,
+            3 => WcKind::Partial,
             _ => {
-                let wc = is_write_combined(self.start, self.len);
-                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
-                if wc {
+                let kind = classify_write_combined(self.start, self.len, wc_min);
+                let code = match kind {
+                    WcKind::None => 1,
+                    WcKind::Whole => 2,
+                    WcKind::Partial => 3,
+                };
+                let prev = self.wc.swap(code, Ordering::Relaxed);
+                if prev == 0 && kind == WcKind::Whole && log_whole {
                     tracing::info!(
                         start = format_args!("{:#x}", self.start),
                         len = format_args!("{:#x}", self.len),
                         "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
                     );
                 }
-                wc
+                kind
             }
         }
     }
@@ -6505,8 +6706,9 @@ impl Shadow {
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    /// are, and nothing of them is sent ([`land_echo`]). With `all`, every
+    /// page of it is looked at so ([`take_blocks`]).
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -6522,11 +6724,12 @@ impl Shadow {
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
+                if landed && next - at == KERNEL_PAGE {
                     bits[page / 64] &= !(1 << (page % 64));
                 }
+                let noted = landed || all;
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
@@ -6576,8 +6779,11 @@ impl Shadow {
             static RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && self.card.is_some() && !crate::host::upcheck::on() {
+                let blocks = take_blocks();
+                if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                    return self.take_landed(from, to, blocks);
+                }
             }
             return self.copy(from, to);
         };
@@ -7664,6 +7870,98 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     });
 }
 
+/// Whether a thread also remembers what its asks for memory outside buffers
+/// found (`VICTORY_QUICK_FIND_WINDOWS=1`, set by `scripts/play-foxhound.ps1`;
+/// off without it, and only on the 4 MiB grid without tails: with finer
+/// windows the answer depends on the other windows).
+///
+/// [`FOUND`] holds buffers only; an ask outside every buffer still walks up
+/// to 64 buffers under their lock, then the windows' lock. Here the answer is
+/// kept while neither table has changed ([`BUFFERS_CHANGED`],
+/// [`LOOSE_CHANGED`]), by the same rule. mandy measured the frame -0.9 to
+/// -2.4 ms with it.
+///
+/// After ProjectLeonida/mandy d27ba8b68 (NotRexed), LEONIDA_QUICK_FIND_WINDOWS,
+/// which ported it from gmanka/victory 32be36d (fork PR #1237).
+fn quick_windows() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_QUICK_FIND_WINDOWS") {
+        return on && !fine();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_FIND_WINDOWS").is_some_and(|v| v == "1")) && !fine()
+}
+
+/// How often [`LOOSE`] was taken to lose a window (before it is looked at).
+static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// [`LOOSE`] to take a window out of. As [`buffers`]: the count goes up once
+/// the lock is held and before anything is looked at, so a thread that took
+/// an answer out of its memory and finds the count as it was has an answer
+/// from before the window was counted as held by nobody else.
+fn loose_taking() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
+    let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+    map
+}
+
+/// What a thread remembers of its asks: (address, bytes), the two counts
+/// they were answered at, and the answer, held weakly.
+struct Memory<T>(Vec<(u64, u64, (u64, u64), std::sync::Weak<T>)>);
+
+impl<T> Memory<T> {
+    const fn new() -> Self {
+        Memory(Vec::new())
+    }
+
+    fn get(&self, address: u64, len: u64, counts: (u64, u64)) -> Option<Arc<T>> {
+        let (a, n, at, answer) = self.0.get(found_at(address, len))?;
+        ((*a, *n, *at) == (address, len, counts)).then(|| answer.upgrade()).flatten()
+    }
+
+    fn put(&mut self, address: u64, len: u64, counts: (u64, u64), answer: &Arc<T>) {
+        if self.0.is_empty() {
+            self.0.resize_with(FOUND_MOST, || (0, 0, (0, 0), std::sync::Weak::new()));
+        }
+        self.0[found_at(address, len)] = (address, len, counts, Arc::downgrade(answer));
+    }
+}
+
+thread_local! {
+    /// The answers of [`lookup`] that were windows ([`quick_windows`]).
+    static FOUND_WINDOWS: std::cell::RefCell<Memory<Shadow>> = const { std::cell::RefCell::new(Memory::new()) };
+}
+
+/// The two counts: of [`BUFFERS`] and of [`LOOSE`].
+fn table_counts() -> (u64, u64) {
+    (BUFFERS_CHANGED.load(Ordering::SeqCst), LOOSE_CHANGED.load(Ordering::SeqCst))
+}
+
+/// What this thread remembers of an ask of memory outside buffers, if
+/// neither table changed since `counts` (read before the ask was looked at).
+fn found_window(address: u64, len: u64, counts: (u64, u64)) -> Option<Arc<Shadow>> {
+    let shadow = FOUND_WINDOWS.with(|f| f.borrow().get(address, len, counts))?;
+    // As `found`: whoever takes a map to let a copy go that nobody holds
+    // finds it held now, or had counted before.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if table_counts() != counts {
+        return None;
+    }
+    // As `loose` notes an ask of a window it hands out.
+    note_ask(&shadow, address, address.saturating_add(len.max(1)), len <= 1);
+    Some(shadow)
+}
+
+/// `loose`, and a window it gives is remembered ([`quick_windows`]) at
+/// `counts`, which were read before the tables were looked at.
+fn loose_remembered(address: u64, len: u64, end: u64, any: bool, counts: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
+    let shadow = loose(address, end, len <= 1, any)?;
+    if let Some(counts) = counts.filter(|_| shadow.window) {
+        FOUND_WINDOWS.with(|f| f.borrow_mut().put(address, len, counts, &shadow));
+    }
+    Some(shadow)
+}
+
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -7704,7 +8002,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = loose_taking();
         let keys: Vec<(u64, u64)> = map
             .range((at.saturating_sub(WINDOW), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
@@ -7853,6 +8151,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
     }
+    // Read before either table is (a change since makes the answer old).
+    let counts = (quick && quick_windows()).then(table_counts);
+    if let Some(counts) = counts
+        && let Some(shadow) = found_window(address, len, counts)
+    {
+        return Some(shadow);
+    }
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
@@ -7868,7 +8173,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose_remembered(address, len, end, any, counts);
             }
         }
     }
@@ -7881,7 +8186,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose_remembered(address, len, end, any, counts);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -8332,26 +8637,30 @@ fn note_overlap(map: &BTreeMap<(u64, u64), Arc<Shadow>>, start: u64, len: u64) {
     }
 }
 
+/// An ask of `[address, end)` was answered with a window: it was used now,
+/// and what was asked of it is noted.
+fn note_ask(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
+    // (Read first: the lines are shared by all recording threads.)
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+    if shadow.asked[0].load(Ordering::Relaxed) > address {
+        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+    }
+    if shadow.asked[1].load(Ordering::Relaxed) < end {
+        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+    }
+    if unsized_ask {
+        shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
-        // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
-        }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
-    };
+    let note = |shadow: &Shadow| note_ask(shadow, address, end, unsized_ask);
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
@@ -9543,5 +9852,138 @@ mod snapshot_pool_tests {
         assert_eq!(snapshot_pool_bytes(false, true, true, None), 0);
         assert_eq!(snapshot_pool_bytes(true, false, false, Some(64)), 64 << 20);
         assert_eq!(snapshot_pool_bytes(false, true, false, Some(8)), 8 << 20);
+    }
+}
+
+#[cfg(test)]
+mod window_memory_tests {
+    use super::Memory;
+    use std::sync::Arc;
+
+    // After ProjectLeonida/mandy d27ba8b68 (NotRexed).
+    #[test]
+    fn an_answer_is_given_back_only_at_the_counts_it_was_made_at() {
+        let mut memory = Memory::<u32>::new();
+        let answer = Arc::new(7u32);
+        assert!(memory.get(0x1000, 64, (1, 1)).is_none(), "an empty memory answers nothing");
+        memory.put(0x1000, 64, (1, 1), &answer);
+        assert_eq!(memory.get(0x1000, 64, (1, 1)).as_deref(), Some(&7));
+        // Either table changed: the answer is of before.
+        assert!(memory.get(0x1000, 64, (2, 1)).is_none());
+        assert!(memory.get(0x1000, 64, (1, 2)).is_none());
+        // Another ask is another answer, whatever shares its slot.
+        assert!(memory.get(0x1000, 65, (1, 1)).is_none());
+        assert!(memory.get(0x2000, 64, (1, 1)).is_none());
+    }
+
+    #[test]
+    fn a_copy_nothing_holds_any_more_is_not_given_back() {
+        let mut memory = Memory::<u32>::new();
+        let answer = Arc::new(9u32);
+        memory.put(0x4000_0000, 1, (3, 3), &answer);
+        assert!(memory.get(0x4000_0000, 1, (3, 3)).is_some());
+        drop(answer);
+        assert!(memory.get(0x4000_0000, 1, (3, 3)).is_none(), "weakly held");
+    }
+
+    #[test]
+    fn a_newer_ask_in_the_same_slot_replaces_the_older() {
+        let mut memory = Memory::<u32>::new();
+        let (a, b) = (Arc::new(1u32), Arc::new(2u32));
+        memory.put(0x1000, 8, (1, 1), &a);
+        memory.put(0x1000, 8, (2, 1), &b);
+        assert!(memory.get(0x1000, 8, (1, 1)).is_none());
+        assert_eq!(memory.get(0x1000, 8, (2, 1)).as_deref(), Some(&2));
+    }
+}
+
+#[cfg(test)]
+mod write_combined_subrange_tests {
+    use super::{
+        WcKind, classify_write_combined, title_memory_write_combined, wc_subrange_enabled, without_write_combined,
+        write_combined_freed,
+    };
+
+    struct Cleanup(u64, u64);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            write_combined_freed(self.0 as usize, self.1 as usize);
+        }
+    }
+
+    // After ProjectLeonida/mandy f85d1790a (hardly-relevant).
+    #[test]
+    fn classify_write_combined_distinguishes_none_whole_and_partial() {
+        let base = 0x7b00_0000_0000u64;
+        let mib = 1024 * 1024;
+        let _guard = Cleanup(base, 32 * mib);
+        // Small under-floor region + larger covering region.
+        title_memory_write_combined(base as usize, (512 * 1024) as usize);
+        title_memory_write_combined((base + 2 * mib) as usize, (2 * mib) as usize);
+        title_memory_write_combined((base + 2 * mib) as usize, (4 * mib) as usize);
+        // Standalone 2 MiB region for a mixed span.
+        title_memory_write_combined((base + 10 * mib) as usize, (2 * mib) as usize);
+
+        assert_eq!(classify_write_combined(base + 20 * mib, 4 * mib, mib), WcKind::None, "outside");
+        assert_eq!(classify_write_combined(base, mib, mib), WcKind::None, "overlapping below the floor");
+        assert_eq!(classify_write_combined(base, mib, 512 * 1024), WcKind::Partial, "meets a smaller floor");
+        assert_eq!(classify_write_combined(base + 2 * mib, 4 * mib, mib), WcKind::Whole, "covered by one region");
+        assert_eq!(classify_write_combined(base + 9 * mib, 6 * mib, mib), WcKind::Partial, "mixed span");
+    }
+
+    /// The 5-part 185 MiB heap: a declared range loses its write-combined
+    /// parts, and keeps the rest, cut in order.
+    #[test]
+    fn write_combined_parts_leave_a_declared_range() {
+        let base = 0x7c00_0000_0000u64;
+        let mib = 1024 * 1024;
+        let _guard = Cleanup(base, 200 * mib);
+        title_memory_write_combined((base + 10 * mib) as usize, mib as usize);
+        title_memory_write_combined((base + 11 * mib) as usize, (27 * mib) as usize);
+        title_memory_write_combined((base + 38 * mib) as usize, (47 * mib) as usize);
+        // A 512 KiB region is under the 1 MiB floor.
+        title_memory_write_combined((base + 190 * mib) as usize, (512 * 1024) as usize);
+
+        let (kept, left) = without_write_combined(&[(base + 11 * mib, base + 185 * mib)], mib);
+        assert_eq!(kept, [(base + 85 * mib, base + 185 * mib)]);
+        assert_eq!(left, 74 * mib);
+        // Inside one region: nothing left.
+        let (kept, left) = without_write_combined(&[(base + 40 * mib, base + 40 * mib + 256 * 1024)], mib);
+        assert!(kept.is_empty());
+        assert_eq!(left, 256 * 1024);
+        // Under the floor: kept.
+        let (kept, left) = without_write_combined(&[(base + 185 * mib, base + 195 * mib)], mib);
+        assert_eq!(kept, [(base + 185 * mib, base + 195 * mib)]);
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn many_holes_leave_many_segments() {
+        let base = 0x7a00_0000_0000u64;
+        let mib = 1024 * 1024;
+        let _guard = Cleanup(base, 32 * mib);
+        for hole in 0..5 {
+            title_memory_write_combined((base + (1 + 2 * hole) * mib) as usize, mib as usize);
+        }
+        let (kept, left) = without_write_combined(&[(base, base + 12 * mib)], mib);
+        assert_eq!(
+            kept,
+            [
+                (base, base + mib),
+                (base + 2 * mib, base + 3 * mib),
+                (base + 4 * mib, base + 5 * mib),
+                (base + 6 * mib, base + 7 * mib),
+                (base + 8 * mib, base + 9 * mib),
+                (base + 10 * mib, base + 12 * mib),
+            ]
+        );
+        assert_eq!(left, 5 * mib);
+    }
+
+    #[test]
+    fn wc_subrange_switch_policy_cases() {
+        assert!(!wc_subrange_enabled(false, false));
+        assert!(wc_subrange_enabled(false, true));
+        assert!(!wc_subrange_enabled(true, true), "VICTORY_WC_NO_BACK=0 turns the sub-range off");
     }
 }
