@@ -3673,11 +3673,53 @@ fn give_list_uploads(uploads: Vec<ListUpload>) {
     drop(dropped);
 }
 
+/// Runs of addresses, joined where they meet or overlap. After ProjectLeonida/mandy 3df83de57
+/// (NotRexed), `LEONIDA_INDIRECT_BATCH=3` and `4`.
+#[derive(Default)]
+pub(crate) struct Spans(std::collections::BTreeMap<u64, u64>);
+
+impl Spans {
+    /// Adds `[start, end)`.
+    pub(crate) fn add(&mut self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        let (mut start, mut end) = (start, end);
+        // The run that begins before `start` and reaches it takes the new one in.
+        if let Some((&s, &e)) = self.0.range(..start).next_back()
+            && e >= start
+        {
+            if e >= end {
+                return;
+            }
+            start = s;
+        }
+        // Every run that begins inside (or right at the end) is joined to it.
+        let inside: Vec<u64> = self.0.range(start..=end).map(|(&s, _)| s).collect();
+        for s in inside {
+            if let Some(e) = self.0.remove(&s) {
+                end = end.max(e);
+            }
+        }
+        self.0.insert(start, end);
+    }
+
+    /// Whether any byte of `[start, end)` is in a run.
+    pub(crate) fn touches(&self, start: u64, end: u64) -> bool {
+        // (The runs do not overlap: only the last one that begins before `end` can reach in.)
+        end > start && self.0.range(..end).next_back().is_some_and(|(_, &e)| e > start)
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    /// The title memory shaders of this list may write through buffer views
+    /// ([`HostList::shaders_write`]) since its open batch of indirect records was opened
+    /// ([`HostList::batch_opened`]; `VICTORY_INDIRECT_BATCH=4`).
+    batch_spans: Spans,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -10000,6 +10042,28 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// Shaders recorded in this list may write `[address, address + len)` of title memory
+    /// through a buffer view (`crate::shadow::Shadow::shader_writes` says so of every view a
+    /// storing shader is bound for unordered access): kept since the open batch's pass, for
+    /// [`HostList::shaders_wrote_since`]. Only kept where it is asked (`crate::draw::batch_spans`).
+    /// After ProjectLeonida/mandy 120ffc2a4 (NotRexed).
+    pub(crate) fn shaders_write(&self, address: u64, len: u64) {
+        self.deferred().batch_spans.add(address, address.saturating_add(len));
+    }
+
+    /// A batch of indirect records was opened in this list: what its shaders may write is
+    /// kept anew from here ([`HostList::shaders_wrote_since`]).
+    pub(crate) fn batch_opened(&self) {
+        self.deferred().batch_spans = Spans::default();
+    }
+
+    /// Whether shaders this list was told of ([`HostList::shaders_write`]) since its open batch
+    /// was opened ([`HostList::batch_opened`]) may write any of `[address, address + len)` of
+    /// title memory: a record there has to be clamped behind them, in another batch.
+    pub(crate) fn shaders_wrote_since(&self, address: u64, len: u64) -> bool {
+        self.deferred().batch_spans.touches(address, address.saturating_add(len))
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the

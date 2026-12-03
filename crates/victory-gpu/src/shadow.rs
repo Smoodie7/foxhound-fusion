@@ -5441,6 +5441,12 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // (For indirect batches that end by what was declared written, `VICTORY_INDIRECT_BATCH=4`:
+        // the list keeps every range its shaders may write, whatever is done about copying it
+        // back. After ProjectLeonida/mandy 3df83de57.)
+        if crate::draw::batch_spans() {
+            list.shaders_write(address, len.min(self.left(address)));
+        }
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -5479,6 +5485,10 @@ impl Shadow {
     /// so do copies in place and those whose writes stay on the card, which
     /// keep nothing to compare.)
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // (Whatever part of the range is copied back below, the shaders are bound to all of it.)
+        if crate::draw::batch_spans() {
+            list.shaders_write(address, len.min(self.left(address)));
+        }
         if self.place.is_some() || self.writes_stay_on_card() {
             return self.gpu_writes(list, address, len);
         }
